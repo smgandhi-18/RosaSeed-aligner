@@ -1,0 +1,2933 @@
+/*************************************************************************************
+                           The MIT License
+
+   BWA-MEM2  (Sequence alignment using Burrows-Wheeler Transform),
+   Copyright (C) 2019  Intel Corporation, Heng Li.
+
+   Permission is hereby granted, free of charge, to any person obtaining
+   a copy of this software and associated documentation files (the
+   "Software"), to deal in the Software without restriction, including
+   without limitation the rights to use, copy, modify, merge, publish,
+   distribute, sublicense, and/or sell copies of the Software, and to
+   permit persons to whom the Software is furnished to do so, subject to
+   the following conditions:
+
+   The above copyright notice and this permission notice shall be
+   included in all copies or substantial portions of the Software.
+
+   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+   EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+   MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+   NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS
+   BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN
+   ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
+   CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+   SOFTWARE.
+
+Authors: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@intel.com>;
+         Heng Li <hli@jimmy.harvard.edu>
+*****************************************************************************************/
+
+#include <iostream>
+#include <stdlib.h>
+#include <string.h>
+#include <stdio.h>
+#include <math.h>
+#include "kstring.h"
+#include "bwamem.h"
+#include "bam_writer.h"
+#include "kvec.h"
+#include "utils.h"
+#include "ksw.h"
+#include "bandedSWA.h"
+#include "kswv.h"
+#include "matesw_u8.h"
+#include "simd_dispatch.h"
+#include "rescue_prune.h"
+#include "rescue_band.h"
+#include "rescue_env.h"
+#include "meth_xm.h"   /* meth_chem_t: exact rescue pruning under --meth is EM-seq only */
+#include <chrono>
+
+#ifdef USE_MALLOC_WRAPPERS
+#  include "malloc_wrap.h"
+#endif
+
+/* ---- k-mer-anchored banded mate rescue (opt->rescue_kmer) --------------------
+ * Mate rescue Smith-Watermans a read against a ~kilobase reference window chosen
+ * by insert size (mem_matesw_batch_pre/post). With --rescue-kmer set, find the
+ * read's dominant k-mer exact-match diagonal within that window and band the SW
+ * to that diagonal +/- rescue_band, falling back to the full window when no
+ * anchor gathers enough votes. Opt-in and NOT byte-identical: the narrowed
+ * window yields a different suboptimal score (csub -> MAPQ), so it is off by
+ * default and enabled by --fast. The kswv kernel is unchanged -- narrowing just
+ * hands it a shorter reference window. (Exact rescue pruning, below, also
+ * narrows windows and is on by default where it runs, but only to a hull proven
+ * to reproduce every consumed field, so it is byte-identical.) */
+#include <vector>
+#include <atomic>
+#include <cerrno>
+#include <climits>
+#include <cstdint>
+#include <algorithm>
+
+/* BWA_MEM3_DEBUG_RESCUE_STATS: count how the anchor gate actually resolved.
+ * Wall time alone cannot distinguish "narrowing helped" from "narrowing almost
+ * never fired", and the vote floor and uniqueness guard can silently drive the
+ * narrowing rate to zero while the scan still costs its O(M + l_ms) pass. These
+ * rates are the metric that explains a wall delta, so they are instrumented
+ * rather than inferred. Off in normal builds (the counters do not exist), and
+ * named per the BWA_MEM3_DEBUG_* convention the ci.yml -D list is linted
+ * against. */
+#ifdef BWA_MEM3_DEBUG_RESCUE_STATS
+#  include <atomic>
+std::atomic<uint64_t> g_rescue_stat_scans{0};      /* anchor scans that ran the vote */
+std::atomic<uint64_t> g_rescue_stat_narrowed{0};   /* ... that banded the SW         */
+std::atomic<uint64_t> g_rescue_stat_skipped{0};    /* ... that dropped the SW        */
+#endif
+
+namespace {
+
+/* Result of one anchor scan. `scanned` is the contract that matters: it is false
+ * on the two paths that return BEFORE the diagonal vote runs (window or read
+ * shorter than k; no k-mer indexed at all), and on those paths best_v and
+ * n_kmer are meaningless and MUST NOT be consumed. In particular the skip gate
+ * keys on `scanned && best_v < ...`, never on `!narrowed` -- the edge-clamp
+ * decline below scans successfully and can carry a strong best_v, so treating
+ * "did not narrow" as "no anchor" would skip exactly the windows where the read
+ * hangs off the window edge. */
+struct matesw_anchor_t {
+    int  best_v;     /* votes on the winning diagonal (valid iff scanned)       */
+    int  n_kmer;     /* distinct query k-mers indexed (valid iff scanned)       */
+    int  ob, oe;     /* narrowed window sub-range (valid iff narrowed)          */
+    bool narrowed;   /* band the rescue SW to [ob,oe)                           */
+    bool scanned;    /* the diagonal vote ran; the counts above are meaningful  */
+};
+
+/* Storage model: the index keeps only the NEWEST query position per k-mer code,
+ * so each window k-mer casts exactly one vote.
+ * The alternative -- chaining every query position, so a code occurring m times
+ * in the read and n times in the window casts m*n votes -- never misses a vote
+ * on the true diagonal, but costs a chain walk whose length grows as
+ * read_length / alphabet^k and is what makes small k expensive.
+ *
+ * Measured on a 644k-pair bisulfite set: single-position storage narrows 98.29%
+ * of scans versus 98.84% for chaining, at equal-or-better accuracy (recall at
+ * MAPQ>=60 was 5 reads higher) and ~1% less wall time. The lost votes are the
+ * repeated-k-mer case, where keeping the newest occurrence can retain the wrong
+ * one; that costs half a percent of narrowing and buys back the chain walk. */
+
+/* Find the dominant k-mer exact-match diagonal of the (oriented) read within the
+ * reference window ref[0..M) and report both the banding decision and the raw
+ * vote statistics the caller's skip gate needs. Narrowing requires the winning
+ * diagonal to clear MEM_RESCUE_MIN_VOTES; the band is opt->rescue_band either
+ * side, and is declined when the clamped span would come out shorter than the
+ * query.
+ *
+ * Only mem_matesw_batch_pre calls this: it runs the scan once per enqueued pair
+ * and stores the resulting offset in mmc->rescue_narrow_off[tid] (keyed by regid)
+ * for mem_matesw_batch_post to read back, so _post never re-derives the window.
+ * `collapse` reduces the alphabet for the anchor scan only (1 = C->T / OT,
+ * 2 = G->A / OB, 0 = none) so exact k-mers survive the bisulfite conversion
+ * under --meth; the SW still sees the real bases. */
+static matesw_anchor_t matesw_kmer_anchor(const mem_opt_t *opt, const uint8_t *ref, int M,
+                                          const uint8_t *ms, int l_ms, int is_rev, int collapse)
+{
+    matesw_anchor_t res = { 0, 0, 0, 0, false, false };
+
+    /* The CLI rejects K outside [1,MEM_RESCUE_KMER_MAX]; clamp defensively so a
+     * caller that sets opt->rescue_kmer directly cannot overflow the uint32 code. */
+    int k = opt->rescue_kmer;
+    if (k < 1) k = 1;
+    if (k > MEM_RESCUE_KMER_MAX) k = MEM_RESCUE_KMER_MAX;
+    /* Returns before the indexing loop below, so no slot was claimed and the
+     * touched-slot reset is vacuous. See the reset-invariant note there. */
+    if (M < k || l_ms < k) return res;
+
+    auto col = [collapse](uint8_t b) -> uint8_t {
+        if (b > 3) return b;
+        if (collapse == 1 && b == 1) return 3;   /* C -> T */
+        if (collapse == 2 && b == 2) return 0;   /* G -> A */
+        return b;
+    };
+
+    /* oriented (RC for is_rev), collapsed query bases */
+    static thread_local std::vector<uint8_t> q;
+    if ((int)q.size() < l_ms) q.resize(l_ms);
+    if (is_rev) for (int i = 0; i < l_ms; ++i) { uint8_t c = ms[l_ms-1-i]; q[i] = col((c < 4)? 3-c : 4); }
+    else        for (int i = 0; i < l_ms; ++i) q[i] = col(ms[i]);
+
+    /* index the read's k-mers in a fixed open-addressing hash (O(read) build,
+     * O(1) lookup); reset only the touched slots each call.
+     *
+     * HMAX caps occupancy so both probe loops below always terminate on an empty
+     * slot: a read offers up to l_ms - k + 1 distinct k-mers, which exceeds the
+     * HS slots for a mate of ~1 kb or longer (the K=6 code space is 4096), and a
+     * full table would make linear probing spin forever. touched.size() IS the
+     * occupancy -- every insert pushes exactly one slot and the reset loop below
+     * empties exactly those -- so no separate counter is needed. Stopping early
+     * leaves a partial index, which is safe: the vote scan then sees fewer
+     * anchors and falls back to the full window if votes stay under threshold. */
+    constexpr int HS = 1024, HMASK = HS - 1;
+    constexpr int HMAX = HS - (HS >> 2);                   /* stop inserting at 75% load */
+    static_assert(HMAX < HS, "the table must retain empty slots or linear probing cannot terminate");
+    static thread_local std::vector<uint32_t> slot_code;   /* 0xFFFFFFFF = empty */
+    static thread_local std::vector<int>      slot_pos;     /* newest query pos per code */
+    static thread_local std::vector<int>      touched;
+    if ((int)slot_code.size() < HS) { slot_code.assign(HS, 0xFFFFFFFFu); slot_pos.assign(HS, -1); }
+    touched.clear();
+
+    uint32_t mask = (k >= 16) ? 0xffffffffu : ((1u << (2*k)) - 1);
+    { uint32_t code = 0; int valid = 0;
+      for (int i = 0; i < l_ms; ++i) {
+          uint8_t c = q[i];
+          if (c > 3) { valid = 0; code = 0; continue; }
+          code = ((code << 2) | c) & mask;
+          if (++valid >= k) {
+              int pos = i - k + 1;
+              uint32_t h = (code * 2654435761u) >> (32 - 10);   /* HS = 1<<10 */
+              while (slot_code[h] != 0xFFFFFFFFu && slot_code[h] != code) h = (h + 1) & HMASK;
+              if (slot_code[h] == 0xFFFFFFFFu) {
+                  if ((int)touched.size() >= HMAX) break;   /* table full enough: stop indexing */
+                  slot_code[h] = code; touched.push_back((int)h);
+              }
+              /* Keep only the NEWEST occurrence of this code, so each window
+               * k-mer casts exactly one vote. See the storage-model note above
+               * the function. */
+              slot_pos[h] = pos;
+          }
+      } }
+    /* Nothing was inserted, so the reset below would be a no-op: returning here
+     * cannot leave a stale slot behind. Every path that DID insert falls through
+     * to the single reset + return at the bottom -- see the invariant there. */
+    if (touched.empty()) return res;
+
+    /* vote diagonals d = (ref k-mer start) - (read k-mer start), index by d+l_ms */
+    int span = M + l_ms + 1;
+    static thread_local std::vector<int> dv;
+    if ((int)dv.size() < span) dv.resize(span);
+    std::fill(dv.begin(), dv.begin() + span, 0);
+    int best_d = 0, best_v = 0;
+    { uint32_t code = 0; int valid = 0;
+      for (int o = 0; o < M; ++o) {
+          uint8_t c = col(ref[o]);
+          if (c > 3) { valid = 0; code = 0; continue; }
+          code = ((code << 2) | c) & mask;
+          if (++valid >= k) {
+              int opos = o - k + 1;
+              uint32_t h = (code * 2654435761u) >> (32 - 10);
+              while (slot_code[h] != 0xFFFFFFFFu && slot_code[h] != code) h = (h + 1) & HMASK;
+              if (slot_code[h] == code) {
+                  int p = slot_pos[h];
+                  int idx = (opos - p) + l_ms;
+                  if (idx >= 0 && idx < span) {
+                      int v = ++dv[idx];
+                      if (v > best_v) { best_v = v; best_d = opos - p; }
+                  }
+              }
+          }
+      } }
+    /* RESET INVARIANT: every path that claimed a slot must reach this line. The
+     * table is static thread_local and initialized exactly once, so a return
+     * placed above it leaves stale slot_code/slot_pos entries; the next call's
+     * probe would then find a live-looking slot pointing at the PREVIOUS read's
+     * position, casting votes on a garbage diagonal. That corruption does not
+     * crash and is invisible to the byte-identity gate, because --rescue-kmer
+     * output is not covered by it. Keep the single exit below: do not add an
+     * early return past this point. */
+    for (int h : touched) slot_code[h] = 0xFFFFFFFFu;
+
+    res.scanned = true;
+    res.best_v  = best_v;
+    res.n_kmer  = (int)touched.size();
+
+    if (best_v >= MEM_RESCUE_MIN_VOTES) {
+        int W = opt->rescue_band > 0 ? opt->rescue_band : MEM_RESCUE_BAND_DEFAULT;
+        int lo_off = best_d - W;         /* read-0 maps to window offset best_d */
+        int hi_off = best_d + l_ms + W;
+        if (lo_off < 0) lo_off = 0;
+        if (hi_off > M) hi_off = M;
+        /* An anchor diagonal near a window edge clamps to a span that can be far
+         * shorter than the query (down to ~k + W when the read hangs off the left
+         * edge). Such a window cannot host a full-length rescue alignment, so the
+         * SW would return a truncated, low score that the caller's
+         * `score >= min_seed_len` gate is liable to reject -- a rescue the full
+         * window might have kept. Keep the full window in that case. Note this
+         * declines NARROWING only: the scan succeeded, so res.scanned stays true
+         * and the caller's skip gate still sees a valid best_v. */
+        if (hi_off - lo_off >= l_ms) {
+            res.ob = lo_off; res.oe = hi_off; res.narrowed = true;
+        }
+    }
+    return res;
+}
+
+/* --rescue-skip: should this orientation's rescue SW be dropped entirely rather
+ * than run against the full window? Only when the scan actually ran and the best
+ * diagonal clears neither the absolute floor nor a fraction of the distinct
+ * query k-mers the anchor index holds (n_kmer = touched.size(), the read's full
+ * distinct count until indexing stops at HMAX = 768 codes). The fractional term
+ * binds only for n_kmer below ~30 -- reads under ~36 bp at k=6 -- and is inert
+ * at 150 bp.
+ *
+ * The floor is an absolute vote count while the vote budget is not: a read offers
+ * l_ms - k + 1 k-mers, so ~145 at 150 bp and ~70 at 75 bp, and the same 10 votes
+ * is twice as harsh a test on the shorter read. Measured skip rates track read
+ * length accordingly -- 14% at 150 bp, 42% at 125 bp, 79% at 75 bp -- so the rate
+ * this gate produces has to be measured per read length rather than assumed. */
+static bool matesw_anchor_declines_rescue(const mem_opt_t *opt, const matesw_anchor_t &anc)
+{
+    if (!opt->rescue_skip || !anc.scanned) return false;
+    return anc.best_v < MEM_RESCUE_SKIP_MIN_VOTES
+        && (double)anc.best_v < (double)anc.n_kmer * MEM_RESCUE_SKIP_FRAC;
+}
+
+/* gar[gcnt+r] sentinel for --rescue-skip: "the anchor gate declined this
+ * orientation; no rescue SW runs for it". A DISTINCT value from -1 is required:
+ * -1 already means "re-run this orientation through the scalar ksw_align2" in
+ * mem_matesw_batch_post, so reusing it would run the full UNBANDED scalar SW --
+ * the exact opposite of skipping, and slower than doing nothing. */
+static const int32_t MATESW_GAR_DECLINED = -2;
+
+/* gar[gcnt+r] sentinel for exact rescue pruning: the filter PROVED this orientation's SW would
+ * score below min_seed_len, so it is not enqueued. Unlike MATESW_GAR_DECLINED this must behave
+ * exactly like a real failing rescue: mem_matesw_batch_post substitutes a zero-score result and
+ * takes the normal gate-fails path (++n and the per-orientation dedup), keeping output identical. */
+static const int32_t MATESW_GAR_PROVEN_FAIL = -3;
+
+/* mem_matesw_batch_pre stores the narrowing offset per enqueued pair (keyed by
+ * regid, stable under the batch's sort_classify / length-sort reorder) in
+ * mmc->rescue_narrow_off[tid], so mem_matesw_batch_post reads it back instead of
+ * re-running the anchor scan. Returns the slot for regid, growing the buffer. */
+static int32_t *matesw_narrow_slot(mem_cache *mmc, int32_t tid, int64_t regid)
+{
+    if (regid >= mmc->rescue_narrow_cap[tid]) {
+        const int64_t cap = regid + 1024;
+        int32_t *grown = (int32_t *) realloc(mmc->rescue_narrow_off[tid], (size_t)cap * sizeof(int32_t));
+        xassert(grown != NULL, "out of memory: rescue_narrow_off");
+        mmc->rescue_narrow_off[tid] = grown;
+        mmc->rescue_narrow_cap[tid] = cap;
+    }
+    return &mmc->rescue_narrow_off[tid][regid];
+}
+
+/* mem_matesw_batch_pre records each anchor's rescue skip set per tid, keyed by gcnt / 4, so
+ * mem_pair_resolve_batch_post can hand it back to mem_matesw_batch_post while the mate list is
+ * unchanged. Returns the slot for anchor, growing the buffer (as matesw_narrow_slot above). */
+static uint8_t *matesw_skip_slot(mem_cache *mmc, int32_t tid, int64_t anchor)
+{
+    if (anchor >= mmc->rescue_skip_set_cap[tid]) {
+        const int64_t cap = anchor + 1024;
+        uint8_t *grown = (uint8_t *) realloc(mmc->rescue_skip_set[tid], (size_t)cap);
+        xassert(grown != NULL, "out of memory: rescue_skip_set");
+        mmc->rescue_skip_set[tid] = grown;
+        mmc->rescue_skip_set_cap[tid] = cap;
+    }
+    return &mmc->rescue_skip_set[tid][anchor];
+}
+
+/* This tid's banded-rescue batch (mem_cache::rescue_band), created on first use. */
+static RescueBandBatch &matesw_band(mem_cache *mmc, int32_t tid)
+{
+    if (!mmc->rescue_band[tid]) mmc->rescue_band[tid] = rescue_band_batch_new();
+    return *mmc->rescue_band[tid];
+}
+
+/* Exact rescue pruning (rescue_prune.h). Default ON where it runs (below); BWA3_RESCUE_PRUNE=0
+ * disables it (with BWA3_RESCUE_BAND=0, the reference path of the byte-identity A/B).
+ * BWA3_RESCUE_PRUNE_MAX_HITS (default: rescue_prune_max_hits below) skips the filter on windows
+ * sharing more K-mer hits with the mate than that, where it would cost more than the DP rows it
+ * saves; a malformed value is reported and the default used. Read once. */
+static bool rescue_prune_enabled()
+{
+    static const bool on = rescue_env_on("BWA3_RESCUE_PRUNE");
+    return on;
+}
+/* The hit gate: BWA3_RESCUE_PRUNE_MAX_HITS, else rescue_prune_max_hits_default (rescue_prune.h,
+ * which the band harness shares). band_parents: this run bands its pruned parents (always without
+ * --meth; under --meth where rescue_band_meth_on holds, as for a relation run). Run-constant
+ * (rescue_run). */
+static int rescue_prune_max_hits(const mem_opt_t *opt, bool band_parents)
+{
+    static const int env = rescue_env_int("BWA3_RESCUE_PRUNE_MAX_HITS", -1);
+    if (env >= 0) return env;
+    return rescue_prune_max_hits_default(rescue_band_enabled(), opt->meth_mode && !band_parents);
+}
+/* Whether the exact rescue shortcuts are built and enabled at all: they need a SIMD filter (NEON on
+ * aarch64, its SSE4.1 / SSSE3 port on the AVX2 and AVX-512 builds; RESCUE_PRUNE_HAVE_SIMD), since
+ * the portable scalar filter alone costs more than it saves against the kswv kernels, and
+ * BWA3_RESCUE_PRUNE. rescue_prune_runs and rescue_band_runs add the per-run preconditions. */
+static bool rescue_prune_on()
+{
+    return RESCUE_PRUNE_HAVE_SIMD && rescue_prune_enabled();
+}
+/* BWA3_RESCUE_PRUNE_STATS=1 prints the rescue shortcuts' counters to stderr at exit as one line,
+ * "[RESCUE_PRUNE] jobs=.. full=.. b1=.. b2=.. rows_in=.. rows_kept=.. jobs16=.. b1_16=.. b2_16=..
+ * kmer_jobs=.. memo_hits=.. reused=.. <stage times> dedup_run=.. dedup_skip=.. dedup_run_regs=..
+ * dedup_skip_regs=.. dedup_insert1=.. dedup_insert1_fast=.. dedup_insert1_tf=.. dedup_s=..". The first fields are the
+ * filter's: jobs filtered, and of them how many kept the full window, were proven to fail (b1, not
+ * enqueued) or were narrowed to a hull (b2), with the reference rows before and after, the calls the
+ * SIMD filter answered from its repeat memo, and of those the jobs answered from an identical
+ * earlier job's result instead of being enqueued (reused, BWA3_RESCUE_REPEAT). They are the
+ * non-vacuity check for the identity A/B: identical output must come with a nonzero number of
+ * pruned rows. jobs16 counts the 16-bit rescue jobs, and b1_16 / b2_16 (included in b1 / b2) the
+ * filter's B1 and B2 decisions on them: the same check for the 16-bit kswv kernels. kmer_jobs
+ * counts the jobs the SIMD filter decided with K-mers longer than 5 (rescue_prune_kmax; not the
+ * scalar filter's decisions), the same check for a scoring that admits them. The dedup_*
+ * fields are the post-rescue dedup's (below), which runs on every architecture, so in a run that
+ * does not prune (rescue_prune_runs) they and jobs16 are the line's only nonzero counters. */
+struct rescue_prune_stats_t {
+    std::atomic<uint64_t> jobs{0}, full{0}, b1{0}, b2{0}, rows_in{0}, rows_kept{0}, jobs16{0}, b1_16{0},
+        b2_16{0}, kmer_jobs{0}, memo_hits{0}, reused{0};
+    /* Thread-summed wall time of the rescue stages (ns): filter + band planning in _pre, kswv
+     * pass 0 (8-bit + 16-bit), the banded pass 0, kswv pass 1 and the banded pass 1. Only measured
+     * when stats are on. */
+    std::atomic<uint64_t> ns_filter{0}, ns_k0{0}, ns_band{0}, ns_k1{0}, ns_b1{0};
+    /* Mate-rescue dedups (BWA3_RESCUE_DEDUP_SKIP): run (with the records they saw), skipped as
+     * provable no-ops, taken by the one-insert path, of those done in O(n), and of those entered
+     * with the list known tie-free (the adjacent-tie check skipped), and their time. */
+    std::atomic<uint64_t> dedup_run{0}, dedup_skip{0}, dedup_run_regs{0}, dedup_skip_regs{0},
+        dedup_insert1{0}, dedup_insert1_fast{0}, dedup_insert1_tf{0}, ns_dedup{0};
+    bool on = rescue_env_opt_in("BWA3_RESCUE_PRUNE_STATS");
+    ~rescue_prune_stats_t() {
+        if (on) fprintf(stderr, "[RESCUE_PRUNE] jobs=%llu full=%llu b1=%llu b2=%llu rows_in=%llu rows_kept=%llu "
+                        "jobs16=%llu b1_16=%llu b2_16=%llu kmer_jobs=%llu memo_hits=%llu reused=%llu filter_s=%.3f "
+                        "kswv_pass0_s=%.3f band_pass0_s=%.3f kswv_pass1_s=%.3f band_pass1_s=%.3f dedup_run=%llu "
+                        "dedup_skip=%llu dedup_run_regs=%llu "
+                        "dedup_skip_regs=%llu dedup_insert1=%llu dedup_insert1_fast=%llu dedup_insert1_tf=%llu "
+                        "dedup_s=%.3f\n",
+                        (unsigned long long)jobs, (unsigned long long)full, (unsigned long long)b1,
+                        (unsigned long long)b2, (unsigned long long)rows_in, (unsigned long long)rows_kept,
+                        (unsigned long long)jobs16, (unsigned long long)b1_16,
+                        (unsigned long long)b2_16, (unsigned long long)kmer_jobs, (unsigned long long)memo_hits,
+                        (unsigned long long)reused,
+                        ns_filter * 1e-9, ns_k0 * 1e-9, ns_band * 1e-9,
+                        ns_k1 * 1e-9, ns_b1 * 1e-9, (unsigned long long)dedup_run,
+                        (unsigned long long)dedup_skip, (unsigned long long)dedup_run_regs,
+                        (unsigned long long)dedup_skip_regs, (unsigned long long)dedup_insert1,
+                        (unsigned long long)dedup_insert1_fast, (unsigned long long)dedup_insert1_tf,
+                        ns_dedup * 1e-9);
+    }
+};
+static inline uint64_t rescue_now_ns()
+{
+    return (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+static rescue_prune_stats_t g_rescue_prune_stats;
+/* The counters above are the run's totals; the counting sites bump this per-thread copy and its
+ * destructor folds it into them when the thread ends. Every worker is joined before exit, and the
+ * main thread's thread-local objects are destroyed before the static ones, so the totals are
+ * complete when the line prints. Bumping the shared atomics directly from every thread charged
+ * the pruning arm of an instrumented A/B seven contended adds per filtered job, against only the
+ * dedup counters in an arm that does not prune, so an instrumented run read a pruning win as a
+ * regression. What the stats knob still costs is two clock reads per job (rescue_now_ns) and
+ * plain adds. */
+struct rescue_prune_tstats_t {
+    uint64_t jobs = 0, full = 0, b1 = 0, b2 = 0, rows_in = 0, rows_kept = 0, jobs16 = 0, b1_16 = 0,
+        b2_16 = 0, kmer_jobs = 0, memo_hits = 0, reused = 0;
+    uint64_t ns_filter = 0, ns_k0 = 0, ns_band = 0, ns_k1 = 0, ns_b1 = 0;
+    uint64_t dedup_run = 0, dedup_skip = 0, dedup_run_regs = 0, dedup_skip_regs = 0, dedup_insert1 = 0,
+        dedup_insert1_fast = 0, dedup_insert1_tf = 0, ns_dedup = 0;
+    ~rescue_prune_tstats_t() {
+        rescue_prune_stats_t &g = g_rescue_prune_stats;
+        g.jobs += jobs; g.full += full; g.b1 += b1; g.b2 += b2; g.rows_in += rows_in;
+        g.rows_kept += rows_kept; g.jobs16 += jobs16; g.b1_16 += b1_16; g.b2_16 += b2_16;
+        g.kmer_jobs += kmer_jobs; g.memo_hits += memo_hits; g.reused += reused;
+        g.ns_filter += ns_filter; g.ns_k0 += ns_k0; g.ns_band += ns_band; g.ns_k1 += ns_k1; g.ns_b1 += ns_b1;
+        g.dedup_run += dedup_run; g.dedup_skip += dedup_skip; g.dedup_run_regs += dedup_run_regs;
+        g.dedup_skip_regs += dedup_skip_regs; g.dedup_insert1 += dedup_insert1;
+        g.dedup_insert1_fast += dedup_insert1_fast; g.dedup_insert1_tf += dedup_insert1_tf;
+        g.ns_dedup += ns_dedup;
+    }
+};
+static thread_local rescue_prune_tstats_t t_rescue_prune_stats;
+/* Skip a mate-rescue dedup that is provably a no-op (see mem_matesw_batch_post). Default ON;
+ * BWA3_RESCUE_DEDUP_SKIP=0 runs every dedup, which is how the byte-identity A/B is run. */
+static bool rescue_dedup_skip_enabled()
+{
+    static const bool on = rescue_env_on("BWA3_RESCUE_DEDUP_SKIP");
+    return on;
+}
+/* Reuse a mate-rescue skip set instead of scanning the mate list: the set mem_matesw_batch_pre
+ * recorded, in mem_matesw_batch_post while the list is unchanged, and four binary searches over a
+ * sorted copy of a list many anchors rescue into, in mem_sam_pe_batch_pre. Default ON;
+ * BWA3_RESCUE_SKIP_REUSE=0 scans the list for every anchor in both steps, which is how the
+ * byte-identity A/B is run. */
+static bool rescue_skip_reuse_enabled()
+{
+    static const bool on = rescue_env_on("BWA3_RESCUE_SKIP_REUSE");
+    return on;
+}
+/* Answer a rescue job that repeats one of the last filtered jobs byte for byte from that job's
+ * result instead of enqueueing it (see mem_matesw_batch_pre). Default ON; BWA3_RESCUE_REPEAT=0
+ * enqueues every job, which is how the byte-identity A/B is run. */
+static bool rescue_repeat_enabled()
+{
+    static const bool on = rescue_env_on("BWA3_RESCUE_REPEAT");
+    return on;
+}
+
+/* The largest filter K for this run (rescue_prune_params::from takes the largest valid K up to
+ * this): BWA3_RESCUE_PRUNE_KMAX (clamped to [5, rescue_prune_scratch_kmax]), else 8 wherever a SIMD
+ * filter runs (RESCUE_PRUNE_HAVE_SIMD; a build without one does not prune, so its 5 is moot). A
+ * scoring whose mismatch and gap costs admit K > 5 (-B 5 or more with the default gap costs,
+ * -x intractg) prunes with longer K-mers: 4x fewer random hits per step, so fewer rows kept.
+ * Wall, K = 5 -> up to 8, -t 16, wgs-5M / wes-5M (5 M read pairs each), interleaved reps:
+ * Graviton 4 (NEON, 3 reps): -B 6 -9.2 / -3.1 %, -B 8 -10.1 / -1.5 %, -x intractg -13.4 / -3.3 %;
+ * Zen 3 (AVX2 tier, 5 reps): -B 6 -4.2 / -0.2 %, -B 8 -3.5 / -1.7 %, -x intractg -5.3 / -2.0 %;
+ * Zen 5 (AVX-512BW tier, 5 reps, with the early B1 and the chained 5-mer prefilter), whose cheaper
+ * kswv leaves less to prune: -B 6 -0.8 / -1.3 %, -B 8 -0.1 / -1.2 %, -x intractg -0.7 / -1.6 %.
+ * --meth takes the same cap, on converted copies and under the relation alike (the lemma for both in
+ * rescue_prune.h); its genomic and neutral defaults admit K = 5 only and the collapsed default
+ * (-B 2) none, so --meth -B 5 and up is where it differs. Graviton 4 (NEON), K = 5 -> up to 8, -t 16,
+ * 10 interleaved reps, wall: EM-seq 5 M pairs genomic -B 6 -18.6 %, collapsed -B 6 -18.6 %; TAPS
+ * 1 M pairs neutral -B 6 -12.4 %, genomic -B 6 -12.8 %; at the --meth defaults flat (K = 5 either way).
+ * The default scoring admits K = 5 alone, so it is unchanged. */
+static int rescue_prune_kmax()
+{
+    static const int dflt = RESCUE_PRUNE_HAVE_SIMD ? rescue_prune_scratch_kmax : 5;
+    static const int env = rescue_env_int("BWA3_RESCUE_PRUNE_KMAX", -1);
+    static const int k = env >= 0 ? std::max(5, std::min(env, rescue_prune_scratch_kmax)) : dflt;
+    return k;
+}
+
+/* The pruning parameters for this run's scoring and threshold (min_seed_len * a), at K up to
+ * rescue_prune_kmax. rescue_prune_params::from checks the lemma's validity conditions, including
+ * minsc > (K - 1) a. */
+static rescue_prune_params rescue_prune_params_for(const mem_opt_t *opt)
+{
+    return rescue_prune_params::from(opt->a, opt->b, opt->o_del, opt->e_del, opt->o_ins, opt->e_ins,
+                                     opt->min_seed_len * opt->a, 5, rescue_prune_kmax());
+}
+
+/* The run's scoring as the band kernels take it (rescue_band.h; from() copies the costs whether or
+ * not the lemma admits them). */
+static rb_scoring rescue_band_scoring_for(const mem_opt_t *opt)
+{
+    return rb_scoring::from(rescue_prune_params_for(opt));
+}
+
+/* Whether banded pass 1 can run in this run's symmetric-scoring batch: the shortcuts are on
+ * (rescue_prune_on), the rescue is non-meth (this batch's kswv and band scoring are the symmetric
+ * ones; --meth bands per OT/OB group in mem_sam_pe_batch, rescue_band_meth_on) and the band
+ * kernels take the scoring
+ * (rb_scoring::valid; the pass-1 band bound of rescue_band.h holds for every such scoring, whether
+ * or not the pruning lemma does, so -B 3 or -O 6,2 -E 1 band pass 1 too). */
+static bool rescue_band_runs(const mem_opt_t *opt)
+{
+    return rescue_prune_on() && !opt->meth_mode && rescue_band_scoring_for(opt).valid();
+}
+
+/* Whether --meth filters under the relation-expanded filter (rescue_prune_params::set_meth_rel)
+ * instead of converted copies: TAPS by default (BWA3_RESCUE_PRUNE_REL: 1 TAPS, 0 never, 2 or more
+ * every run the relation fits). The relation is exact only for a matrix that frees the single
+ * conversion cell, which the genomic and neutral scorings do and collapsed does not (it frees the
+ * mirror cell too, which only converted copies relate); that is checked on the run's two matrices
+ * themselves (rescue_meth_rel_matrix_ok), not inferred from --meth-scoring. */
+static bool rescue_meth_rel(const mem_opt_t *opt)
+{
+    static const int mode = rescue_env_int("BWA3_RESCUE_PRUNE_REL", 1);
+    if (!opt->meth_mode || mode == 0 || (mode == 1 && opt->meth_chem != METH_CHEM_TAPS)) return false;
+    return rescue_meth_rel_matrix_ok(opt->mat_ot, 1, opt->a, opt->b)
+           && rescue_meth_rel_matrix_ok(opt->mat_ob, 0, opt->a, opt->b);
+}
+
+/* Whether pruning can narrow any rescue window in this run, under p = rescue_prune_params_for(opt)
+ * (the per-job caller passes the p it computed): the shortcuts are on (rescue_prune_on),
+ * a scoring the lemma holds for (rescue_prune_params::valid; under --meth the default collapsed
+ * scoring is refused there), and the cost gate (rescue_prune_cost_ok in rescue_prune.h: --meth on
+ * aarch64 with EM-seq chemistry or under the relation (rescue_meth_rel), and on x86 no --meth,
+ * only where the SIMD filter runs, and not at the AVX-512BW tier from seed length 25, -k 25 and up
+ * at any -A). Keys the length sort
+ * (both the non-meth and the per-OT/OB meth batch) and the narrow-offset record / read (each OR'd
+ * with --rescue-kmer, which narrows on its own), so a run that cannot prune runs the pre-pruning
+ * rescue path, apart from banded pass 1 where rescue_band_runs allows it. */
+static bool rescue_prune_runs(const mem_opt_t *opt, const rescue_prune_params &p)
+{
+    /* The kswv tier, read once; bwamem3_simd_init is idempotent and fixes it, as in rb_cost_pct. */
+    static const bool avx512 = [] {
+        bwamem3_simd_init();
+        return bwamem3_simd_tier() == BWAMEM3_TIER_AVX512BW;
+    }();
+    return rescue_prune_on() && p.valid
+        && rescue_prune_cost_ok(p, opt->meth_mode != 0,
+                                opt->meth_chem == METH_CHEM_EMSEQ || rescue_meth_rel(opt), avx512);
+}
+
+/* --meth banding (both passes, the group's matrix) where --meth pruning is off or filters under the
+ * relation (TAPS): there the band pays, while on top of converted-copy pruning (EM-seq) it costs more
+ * than it saves. Pass 0 bands pruned parents, so at the default mode it runs only in the relation
+ * case (mode 2 also bands converted-copy pruned parents). Wall, 5 reps,
+ * -t 16, band vs no band: m8g (Graviton 4, NEON) EM-seq 5 M genomic +1.1 %, -B 4 +1.5 % (a pass-0
+ * band forced on for the measurement and pass 1 alone both lose), collapsed -0.7 %, TAPS 1 M
+ * unpruned -3.3 %; m8a (Zen 5, AVX-512BW; x86 --meth never prunes) EM-seq genomic -3.5 %, collapsed
+ * -2.9 %, -B 4 and TAPS flat; TAPS 1 M on m8g under relation pruning, with vs without banding:
+ * neutral -3.4 % (pass 1 only -3.5 %), genomic -3.8 % (pass 1 only -3.2 %). BWA3_RESCUE_BAND_METH
+ * makes the choice A/B-able: 1 as above, 0 never, 2 or more always (as far as the BAND_* knobs
+ * allow). Like every shortcut it needs rescue_prune_on (a SIMD build, BWA3_RESCUE_PRUNE), and
+ * banding (BWA3_RESCUE_BAND). run_prunes is rescue_prune_runs(opt), which the callers hold. */
+static bool rescue_band_meth_on(const mem_opt_t *opt, bool run_prunes)
+{
+    static const int mode = rescue_env_int("BWA3_RESCUE_BAND_METH", 1);
+    if (!rescue_prune_on() || !rescue_band_enabled() || mode == 0) return false;
+    /* Pruning applies only without --rescue-kmer (rescue_prune_applies), so a --rescue-kmer run
+     * (--fast sets it) prunes nothing and bands as an unpruned run does. */
+    const bool prunes = run_prunes && !opt->rescue_kmer;
+    return mode >= 2 || !prunes || rescue_meth_rel(opt);
+}
+
+/* Whether pruning applies to one rescue job: the run can prune (run_prunes, rescue_prune_runs,
+ * which the caller evaluates once) and --rescue-kmer is off. Both kswv widths: the filter bounds
+ * scores, not lanes, and its hull assumes the 8-bit query padding (kswv_query_quantum8), which is
+ * at least the 16-bit padding (kswv_query_quantum16), so on a 16-bit job it over-counts the pad
+ * columns and its B1 and B2 decisions stay exact. Only banding is 8-bit (the plan() call site). */
+static bool rescue_prune_applies(const mem_opt_t *opt, bool run_prunes)
+{
+    return run_prunes && !opt->rescue_kmer;
+}
+
+/* The run-constant rescue decisions, derived from mem_opt_t once per run (rescue_run below) and
+ * read by every mem_matesw_batch_pre / mem_matesw_batch_post call and by mem_sam_pe_batch: the
+ * pruning parameters (rescue_prune_params_for), whether pruning runs (rescue_prune_runs), with it
+ * whether _pre records a narrowing offset per regid for _post to read (record_narrow, also with
+ * --rescue-kmer), whether --meth filters under the relation (rescue_meth_rel) and the parameter set
+ * each hypothesis takes (pp_ot / pp_ob: the relation, set_meth_rel, or the conversion, set_meth),
+ * whether pruned parents are banded (band_parents: always without --meth; under --meth where
+ * rescue_band_meth_on holds), the scoring the band kernels take (rescue_band_scoring_for; _pre sets
+ * it on its batch before planning), whether banded pass 1 runs (rescue_band_runs) and the hit gate
+ * (rescue_prune_max_hits). Deriving them per _pre call cost 0.18 % of the cycles of a default run
+ * (an aarch64 host at the NEON tier, wes-5M, -t 16, perf: rescue_prune_params::from's divisions
+ * and rescue_prune_runs, once per anchor and before the orientation check that returns most calls
+ * early), the regression #541 left at the default scoring. */
+struct rescue_run_t {
+    /* The inputs the decisions are derived from, so a mem_opt_t rebuilt at the same address or
+     * edited in place is derived anew: the opt, the fields the derivation reads (RESCUE_RUN_KEYS of
+     * them, rescue_run_key) and, under --meth, the two matrices (rescue_meth_rel). */
+    static const int RESCUE_RUN_KEYS = 10;
+    const mem_opt_t *opt = NULL;
+    int key[RESCUE_RUN_KEYS] = {0};
+    int8_t mat_ot[25] = {0}, mat_ob[25] = {0};
+    rescue_prune_params pp, pp_ot, pp_ob;
+    rb_scoring band_sc;
+    bool prunes = false, record_narrow = false, meth_rel = false, band_parents = false, band_runs = false;
+    int max_hits = 0;
+};
+static void rescue_run_key(const mem_opt_t *opt, int key[rescue_run_t::RESCUE_RUN_KEYS])
+{
+    key[0] = opt->a; key[1] = opt->b; key[2] = opt->o_del; key[3] = opt->e_del; key[4] = opt->o_ins;
+    key[5] = opt->e_ins; key[6] = opt->min_seed_len; key[7] = opt->meth_mode; key[8] = opt->meth_chem;
+    key[9] = opt->rescue_kmer;
+}
+static void rescue_run_derive(rescue_run_t &r, const mem_opt_t *opt, const int key[rescue_run_t::RESCUE_RUN_KEYS])
+{
+    r.opt = opt;
+    memcpy(r.key, key, sizeof r.key);
+    memcpy(r.mat_ot, opt->mat_ot, sizeof r.mat_ot);
+    memcpy(r.mat_ob, opt->mat_ob, sizeof r.mat_ob);
+    r.pp = rescue_prune_params_for(opt);
+    r.prunes = rescue_prune_runs(opt, r.pp);
+    r.record_narrow = opt->rescue_kmer || r.prunes;
+    r.meth_rel = rescue_meth_rel(opt);
+    r.band_parents = r.prunes && rescue_band_enabled()
+                     && (!opt->meth_mode || rescue_band_meth_on(opt, r.prunes));
+    r.band_sc = rb_scoring::from(r.pp);
+    r.band_runs = rescue_band_runs(opt);
+    r.max_hits = r.prunes ? rescue_prune_max_hits(opt, r.band_parents) : 0;
+    r.pp_ot = r.pp; r.pp_ob = r.pp;
+    if (r.meth_rel) { r.pp_ot.set_meth_rel(1); r.pp_ob.set_meth_rel(0); }
+    else if (opt->meth_mode) { r.pp_ot.set_meth(1); r.pp_ob.set_meth(0); }
+}
+/* The decisions for opt: this thread's copy, derived when opt or the fields they read change (one
+ * run has one mem_opt_t, so once per thread). _pre and _post may run on different threads for the
+ * same tid; each derives its own. */
+static const rescue_run_t &rescue_run(const mem_opt_t *opt)
+{
+    static thread_local rescue_run_t r;
+    int key[rescue_run_t::RESCUE_RUN_KEYS];
+    rescue_run_key(opt, key);
+    if (r.opt != opt || memcmp(key, r.key, sizeof key) != 0
+        || (opt->meth_mode && (memcmp(r.mat_ot, opt->mat_ot, sizeof r.mat_ot) != 0
+                               || memcmp(r.mat_ob, opt->mat_ob, sizeof r.mat_ob) != 0)))
+        rescue_run_derive(r, opt, key);
+    return r;
+}
+
+/* The oriented mate as the rescue SW sees it: the read itself, or its reverse complement (N,
+ * code >= 4, stays 4). One definition for the pruning filter's copy, the staging copy and the
+ * scalar fallback. */
+static inline void matesw_orient(const uint8_t *ms, int l_ms, int is_rev, uint8_t *out)
+{
+    if (is_rev) for (int l = 0; l < l_ms; l++) out[l] = ms[l_ms - 1 - l] < 4 ? 3 - ms[l_ms - 1 - l] : 4;
+    else memcpy(out, ms, (size_t)l_ms);
+}
+
+/* A rescue job's sort key: its len1 and its index in the batch. */
+struct matesw_key { int32_t len1, idx; };
+
+/* This thread's key scratch, grown to at least n (capacity kept across batches; every batch
+ * rewrites the keys it reads). */
+static matesw_key *matesw_keys(int64_t n)
+{
+    static thread_local std::vector<matesw_key> keys;
+    if ((int64_t)keys.size() < n) keys.resize((size_t)n);
+    return keys.data();
+}
+
+/* matesw_order's hyp for "every pair" (the non-meth batch, whatever the pairs' meth_hyp). */
+static const int MATESW_ANY_HYP = INT_MIN;
+
+/* The order mem_sam_pe_batch scores a rescue batch in, gathered into dst. Of sp[0, n) it takes
+ * the pairs whose meth_hyp is hyp (every pair for MATESW_ANY_HYP), 8-bit (KSW_XBYTE) pairs first
+ * and then 16-bit, each in array order, as sort_classify lays the batch out; returns how many it
+ * took and sets *n8_out to the 8-bit count. Then:
+ *
+ * - by_len (--rescue-kmer and pruning, rescue_prune_runs): length-sort each SIMD-width partition
+ *   so the narrowed short windows group together -- getScores8/16 runs each SIMD-lane group out to
+ *   the group's longest len1, so a full fallback window mixed into a narrowed group wastes the
+ *   saving. Each side of the 8/16-bit split is sorted independently, so the split is preserved.
+ * - part: the 8-bit pairs whose regid is_banded() (the banded parents) move to the front, stably,
+ *   so the kswv remainder keeps its length sort; *nb_out is their count.
+ *
+ * Result-safe: aln[] and mmc->rescue_narrow_off[tid] are keyed by regid and seqBuf* by idr/idq,
+ * so every key travels with the SeqPair it belongs to.
+ *
+ * The sort and the partition order an 8-byte (len1, idx) key per pair rather than the 72-byte
+ * SeqPairs, and the pairs are gathered once, in the final order. std::sort's control flow depends
+ * only on the outcomes of comp(a, b), and comp reads only len1, so sorting the keys makes the same
+ * comparisons as sorting the records did and yields the same permutation, ties included (they
+ * decide which pairs share a kswv lane group). The partition is RescueBandBatch::partition's
+ * stable partition. test_matesw_order.cpp checks both against the record-moving code. */
+template <class IsBanded>
+static int64_t matesw_order(const SeqPair *sp, int64_t n, int hyp, bool by_len, bool part,
+                            IsBanded is_banded, SeqPair *dst, int64_t *n8_out, int64_t *nb_out)
+{
+    xassert(n <= INT32_MAX, "matesw_order: batch index does not fit the key's int32_t");
+    matesw_key *keys = matesw_keys(n);
+    int64_t n8 = 0, nb = 0;
+    for (int64_t i = 0; i < n; i++) {
+        const SeqPair &s = sp[i];
+        if ((hyp != MATESW_ANY_HYP && s.meth_hyp != hyp) || !(s.h0 & KSW_XBYTE)) continue;
+        keys[n8++] = {s.len1, (int32_t)i};
+        if (part && is_banded(s.regid)) ++nb;
+    }
+    int64_t m = n8;
+    for (int64_t i = 0; i < n; i++) {
+        const SeqPair &s = sp[i];
+        if ((hyp != MATESW_ANY_HYP && s.meth_hyp != hyp) || (s.h0 & KSW_XBYTE)) continue;
+        keys[m++] = {s.len1, (int32_t)i};
+    }
+    if (by_len) {
+        auto by_len1 = [](const matesw_key &x, const matesw_key &y) { return x.len1 < y.len1; };
+        std::sort(keys, keys + n8, by_len1);
+        if (m > n8) std::sort(keys + n8, keys + m, by_len1);
+    }
+    int64_t a = 0, o = nb;
+    for (int64_t i = 0; i < n8; i++) {
+        const SeqPair &p = sp[keys[i].idx];
+        dst[nb > 0 && is_banded(p.regid) ? a++ : o++] = p;
+    }
+    for (int64_t i = n8; i < m; i++) dst[i] = sp[keys[i].idx];
+    *n8_out = n8;
+    *nb_out = nb;
+    return m;
+}
+
+/* T5/L3: RAII holder for mem_pair's per-thread scratch vectors. Retaining a
+ * vector's grown capacity across calls (reset n=0, keep .a/.m) removes two
+ * malloc/free pairs per read-pair, but a bare `static thread_local pair64_v`
+ * is a POD with no destructor: its backing .a allocation would never be freed
+ * and LeakSanitizer (the ASan CI row runs LSan) flags it as a per-thread leak
+ * at exit. Wrapping the vector in a type whose destructor frees .a releases the
+ * buffer when the worker thread ends, so the reuse is genuinely leak-free. */
+struct pair64_scratch {
+    pair64_v v = {0, 0, 0};
+    ~pair64_scratch() { free(v.a); }
+};
+} // namespace
+
+/* Test hook: matesw_order over sp[0, n) for every pair (any_hyp) or the pairs whose meth_hyp is
+ * hyp, with banded[regid] != 0 marking a banded parent (regid < n_regid; part when n_regid > 0).
+ * Returns the number of pairs gathered into dst; *n8_out is the 8-bit count and *nb_out the
+ * banded-parent count (the n_banded mem_sam_pe_batch_run gets). */
+int64_t bwamem3_matesw_order_by_index(const SeqPair *sp, int64_t n, bool any_hyp, int hyp, bool by_len,
+                                      const uint8_t *banded, int n_regid, SeqPair *dst, int64_t *n8_out,
+                                      int64_t *nb_out)
+{
+    auto is_banded = [&](int regid) { return regid >= 0 && regid < n_regid && banded[regid] != 0; };
+    return matesw_order(sp, n, any_hyp ? MATESW_ANY_HYP : hyp, by_len, n_regid > 0, is_banded, dst,
+                        n8_out, nb_out);
+}
+
+/* File-scope forward declaration of the dedup/patch entry point defined in
+ * src/bwamem.cpp (kept default-free there). The `mat = NULL` default lives
+ * here only, so [dcl.fct.default]/4 (no redefining a default in one TU) is
+ * satisfied — the historical per-block-scope re-declarations each repeated the
+ * default and only compiled under -fpermissive. */
+extern int mem_sort_dedup_patch(const mem_opt_t *opt, const bntseq_t *bns,
+                                const uint8_t *pac, uint8_t *query, int n,
+                                mem_alnreg_t *a, const int8_t *mat = NULL);
+
+
+#define MIN_RATIO     0.8
+#define MIN_DIR_CNT   10
+#define MIN_DIR_RATIO 0.05
+#define OUTLIER_BOUND 2.0
+#define MAPPING_BOUND 3.0
+#define MAX_STDDEV    4.0
+
+int mem_infer_dir(int64_t l_pac, int64_t b1, int64_t b2, int64_t *dist)
+{
+    int64_t p2;
+    int r1 = (b1 >= l_pac), r2 = (b2 >= l_pac);
+    p2 = r1 == r2? b2 : (l_pac<<1) - 1 - b2; // p2 is the coordinate of read 2 on the read 1 strand
+    *dist = p2 > b1? p2 - b1 : b1 - p2;
+    return (r1 == r2? 0 : 1) ^ (p2 > b1? 0 : 3);
+}
+
+/* Proper-pair bit (FLAG 0x2) for a pair emitted on the no-pairing path.
+ * Returns 2 if the pair is properly paired, 0 otherwise, so callers can OR the
+ * result straight into extra_flag. `which[i]` is the index of the region mate i
+ * actually EMITS; both entries must already be >= 0 and the two EMITTED regions
+ * must be on the same reference sequence (the caller checks h[].rid, which is
+ * derived from a[i].a[which[i]] and so is not recoverable here). Note what that
+ * does NOT cover: on the default path the coordinates read are a[i].a[0].rb,
+ * whose rids nobody compared, so an ALT read can produce a distance spanning
+ * two reference sequences. It then lands outside every pes window and the bit
+ * stays clear. bwa (bwamem_pair.c:411) and bwa-mem2 do exactly the same.
+ *
+ * Which alignment the bit is derived from is the whole point of this function.
+ * Both upstreams use a[0] unconditionally, even though the record they emit is
+ * a[which] (bwa bwamem_pair.c:411; bwa-mem2 inherited it verbatim). #17 switched
+ * bwa-mem3 to a[which] so the bit describes the record it rides on -- sound
+ * reasoning, but 0x2 is aligner-defined, so it is a choice, and as a default it
+ * made bwa-mem3 differ from BOTH upstreams (#362). The default now matches them;
+ * #17's behavior is opt-in via --proper-pair-from-emitted.
+ *
+ * The two expressions differ only when which != 0, which requires the read to
+ * have ALT hits, so this is inert on any run without a `.alt` sidecar.
+ *
+ * Extracted rather than inlined at both mem_sam_pe sites on purpose. The blocks
+ * are verbatim copies of each other, the behavioral difference is unreachable
+ * without an ALT sidecar, and a fix applied to one copy and not the other would
+ * pass every fixture in the suite -- so the duplication is the actual hazard.
+ * One definition also gives the option a testable seam
+ * (test/unit/test_proper_pair_source.cpp). */
+int mem_proper_pair_extra_flag(const mem_opt_t *opt, int64_t l_pac,
+                               const mem_alnreg_v a[2], const int which[2],
+                               const mem_pestat_t pes[4])
+{
+    int64_t dist;
+    int d;
+    const int w0 = opt->proper_pair_from_emitted ? which[0] : 0;
+    const int w1 = opt->proper_pair_from_emitted ? which[1] : 0;
+    d = mem_infer_dir(l_pac, a[0].a[w0].rb, a[1].a[w1].rb, &dist);
+    if (!pes[d].failed && dist >= pes[d].low && dist <= pes[d].high) return 2;
+    return 0;
+}
+
+static int cal_sub(const mem_opt_t *opt, mem_alnreg_v *r)
+{
+    int j;
+    for (j = 1; j < r->n; ++j) { // choose unique alignment
+        int b_max = r->a[j].qb > r->a[0].qb? r->a[j].qb : r->a[0].qb;
+        int e_min = r->a[j].qe < r->a[0].qe? r->a[j].qe : r->a[0].qe;
+        if (e_min > b_max) { // have overlap
+            int min_l = r->a[j].qe - r->a[j].qb < r->a[0].qe - r->a[0].qb? r->a[j].qe - r->a[j].qb : r->a[0].qe - r->a[0].qb;
+            if (e_min - b_max >= min_l * opt->mask_level) break; // significant overlap
+        }
+    }
+    return j < r->n? r->a[j].score : opt->min_seed_len * opt->a;
+}
+
+/* Value at index `k` of the ascending order described by `cnt[0..max_ins]`.
+ *
+ * The counts are a permutation-free description of the sorted array: value v
+ * occupies the index range [cumulative(v-1), cumulative(v)). So the element the
+ * sorted array would hold at `k` is the first v whose cumulative count exceeds k.
+ * Callers only ever pass k < total, which the percentile expressions guarantee.
+ */
+static inline int isize_at_rank(const int64_t *cnt, int max_ins, int64_t k)
+{
+    int64_t seen = 0;
+    for (int v = 0; v <= max_ins; ++v) {
+        seen += cnt[v];
+        if (seen > k) return v;
+    }
+    return max_ins;   /* unreachable while k < total; keeps the return total */
+}
+
+/* Insert-size distribution as counts rather than a collected-then-sorted
+ * array. The candidate filter discards anything above max_ins, so the values are
+ * bounded and a direct-address count array is EXACT -- there is no bucketing
+ * here and nothing is approximated.
+ *
+ * Walking the counts in ascending order visits the same values, the same number
+ * of times, in the same order as walking the sorted array would, and that is
+ * what makes this bit-identical rather than merely equal to within rounding. In
+ * particular the mean and variance loops in mem_pestat_from_counts add each
+ * value `count` times instead of multiplying by count: multiplying is
+ * algebraically the same and numerically different, because floating-point
+ * addition is not associative and the original summed the elements one at a
+ * time.
+ *
+ * Bounded before it sizes an allocation. The old code used max_ins purely as a
+ * filter on collected values, so any value at all was harmless; here it is a
+ * direct-address array bound, and 4*(max_ins+1)*8 bytes with an unbounded
+ * max_ins is a caller-controlled allocation. mem_opt_init() sets 10000 (320 kB)
+ * and no CLI option changes it, but max_ins is read from the caller's mem_opt_t
+ * and this is a library entry point -- an INT_MAX field would ask for 64 GB and
+ * a negative one would convert to a huge size_t. Neither is a value any caller
+ * means, so clamp rather than trust:
+ *
+ *   < 0        -> 0. No insert size satisfies `is <= 0`, so every orientation
+ *                 ends up failed for want of pairs, which is the same outcome
+ *                 as a cohort with no usable pairs.
+ *   > the cap  -> the cap. 1 Mbase is orders of magnitude past any real
+ *                 paired-end library and still only 32 MB of counters.
+ *
+ * The candidate filter uses this bounded value, not opt->max_ins: filtering on
+ * the unclamped field while indexing a clamped array is a heap overflow, not a
+ * fallback. */
+static int mem_pestat_bound(const mem_opt_t *opt)
+{
+    const int kMaxInsCap = 1000000;
+    int max_ins = opt->max_ins;
+    if (max_ins < 0 || max_ins > kMaxInsCap) {
+        int clamped = max_ins < 0 ? 0 : kMaxInsCap;
+        fprintf(stderr, "[0000][PE] max_ins of %d is out of range; using %d\n",
+                max_ins, clamped);
+        max_ins = clamped;
+    }
+    return max_ins;
+}
+
+/* Count the insert-size candidates of pairs [p0, p1) into cnt[dir][is] and
+ * total[dir]. Each pair is judged on its own two regs only, so any partition of
+ * the pairs counted separately and summed gives the same integers. */
+static void mem_pestat_count_pairs(const mem_opt_t *opt, int64_t l_pac, int p0, int p1,
+                                   const mem_alnreg_v *regs, int max_ins,
+                                   int64_t *const cnt[4], int64_t total[4])
+{
+    for (int i = p0; i < p1; ++i) {
+        int dir;
+        int64_t is;
+        mem_alnreg_v *r[2];
+        r[0] = (mem_alnreg_v*)&regs[i<<1|0];
+        r[1] = (mem_alnreg_v*)&regs[i<<1|1];
+        if (r[0]->n == 0 || r[1]->n == 0) continue;
+        if (cal_sub(opt, r[0]) > MIN_RATIO * r[0]->a[0].score) continue;
+        if (cal_sub(opt, r[1]) > MIN_RATIO * r[1]->a[0].score) continue;
+        if (r[0]->a[0].rid != r[1]->a[0].rid) continue; // not on the same chr
+        dir = mem_infer_dir(l_pac, r[0]->a[0].rb, r[1]->a[0].rb, &is);
+        if (is && is <= max_ins) { ++cnt[dir][is]; ++total[dir]; }   /* bounded, not opt->max_ins */
+    }
+}
+
+/* The percentile / mean / std.dev tail of mem_pestat, from a counted histogram
+ * (cnt[d] has max_ins + 1 entries). Shared by the serial and parallel counts so
+ * both run the identical floating-point sequence. */
+static void mem_pestat_from_counts(int max_ins, int64_t *const cnt[4], const int64_t total[4],
+                                   mem_pestat_t pes[4])
+{
+    int d, x;
+    int64_t max;
+    memset(pes, 0, 4 * sizeof(mem_pestat_t));
+    if (bwa_verbose >= 3) fprintf(stderr, "[0000][PE] # candidate unique pairs for (FF, FR, RF, RR): (%lld, %lld, %lld, %lld)\n",
+                                  (long long)total[0], (long long)total[1], (long long)total[2], (long long)total[3]);
+    for (d = 0; d < 4; ++d) { // TODO: this block is nearly identical to the one in bwtsw2_pair.c. It would be better to merge these two.
+        mem_pestat_t *r = &pes[d];
+        const int64_t *q = cnt[d], nq = total[d];
+        int p25, p50, p75;
+        if (nq < MIN_DIR_CNT) {
+            fprintf(stderr, "[0000][PE] skip orientation %c%c as there are not enough pairs\n", "FR"[d>>1&1], "FR"[d&1]);
+            r->failed = 1;
+            continue;
+        } else fprintf(stderr, "[0000][PE] analyzing insert size distribution for orientation %c%c...\n", "FR"[d>>1&1], "FR"[d&1]);
+        /* Same indices the sorted array was subscripted with, so the same values. */
+        p25 = isize_at_rank(q, max_ins, (int64_t)(.25 * nq + .499));
+        p50 = isize_at_rank(q, max_ins, (int64_t)(.50 * nq + .499));
+        p75 = isize_at_rank(q, max_ins, (int64_t)(.75 * nq + .499));
+        r->low  = (int)(p25 - OUTLIER_BOUND * (p75 - p25) + .499);
+        if (r->low < 1) r->low = 1;
+        r->high = (int)(p75 + OUTLIER_BOUND * (p75 - p25) + .499);
+        fprintf(stderr, "[0000][PE] (25, 50, 75) percentile: (%d, %d, %d)\n", p25, p50, p75);
+        fprintf(stderr, "[0000][PE] low and high boundaries for computing mean and std.dev: (%d, %d)\n", r->low, r->high);
+        /* The sorted array is ascending, so its [low, high] filter selects one
+         * contiguous run -- exactly this range of values, each repeated its own
+         * count of times. Hence the inner loops, and hence identical arithmetic. */
+        int lo = r->low  > 0       ? r->low  : 0;
+        int hi = r->high < max_ins ? r->high : max_ins;
+        for (x = 0, r->avg = 0; lo <= hi; ++lo)
+            for (int64_t k = 0; k < q[lo]; ++k)
+                r->avg += lo, ++x;
+        assert(x != 0);
+        r->avg /= x;
+        lo = r->low > 0 ? r->low : 0;
+        for (r->std = 0; lo <= hi; ++lo)
+            for (int64_t k = 0; k < q[lo]; ++k)
+                r->std += (lo - r->avg) * (lo - r->avg);
+        r->std = sqrt(r->std / x);
+        fprintf(stderr, "[0000][PE] mean and std.dev: (%.2f, %.2f)\n", r->avg, r->std);
+        r->low  = (int)(p25 - MAPPING_BOUND * (p75 - p25) + .499);
+        r->high = (int)(p75 + MAPPING_BOUND * (p75 - p25) + .499);
+        if (r->low  > r->avg - MAX_STDDEV * r->std) r->low  = (int)(r->avg - MAX_STDDEV * r->std + .499);
+        if (r->high < r->avg + MAX_STDDEV * r->std) r->high = (int)(r->avg + MAX_STDDEV * r->std + .499);
+        if (r->low < 1) r->low = 1;
+        fprintf(stderr, "[0000][PE] low and high boundaries for proper pairs: (%d, %d)\n", r->low, r->high);
+    }
+    for (d = 0, max = 0; d < 4; ++d)
+        max = max > total[d]? max : total[d];
+    for (d = 0; d < 4; ++d)
+        if (pes[d].failed == 0 && total[d] < max * MIN_DIR_RATIO) {
+            pes[d].failed = 1;
+            fprintf(stderr, "[0000][PE] skip orientation %c%c\n", "FR"[d>>1&1], "FR"[d&1]);
+        }
+}
+
+/* mem_pestat with max_ins already bounded by mem_pestat_bound: the serial count. */
+static void mem_pestat_bounded(const mem_opt_t *opt, int64_t l_pac, int n,
+                               const mem_alnreg_v *regs, mem_pestat_t pes[4], int max_ins)
+{
+    const size_t span = (size_t)max_ins + 1;
+    int64_t *cnt_buf = (int64_t *) calloc(4 * span, sizeof(int64_t));
+    xassert(cnt_buf != NULL, "out of memory allocating insert-size histogram");
+    int64_t *const cnt[4] = { cnt_buf, cnt_buf + span, cnt_buf + 2 * span, cnt_buf + 3 * span };
+    int64_t total[4] = { 0, 0, 0, 0 };
+    mem_pestat_count_pairs(opt, l_pac, 0, n >> 1, regs, max_ins, cnt, total);
+    mem_pestat_from_counts(max_ins, cnt, total, pes);
+    free(cnt_buf);
+}
+
+void mem_pestat(const mem_opt_t *opt, int64_t l_pac, int n,
+                const mem_alnreg_v *regs, mem_pestat_t pes[4])
+{
+    mem_pestat_bounded(opt, l_pac, n, regs, pes, mem_pestat_bound(opt));
+}
+
+/* ---- mem_pestat_par: the candidate count on the kt_for pool -----------------
+ * mem_pestat needs the whole cohort's regs, so it runs between the align and
+ * SAM passes with the pool idle. Its candidate loop (cal_sub over each pair's
+ * regs) is most of its cost -- ~16-30 ms per 1M-read chunk -- and is per-pair
+ * independent, so it runs here as one more kt_for pass. Each worker counts the
+ * pairs of its items into its own histogram slot; the calling thread then sums
+ * the slots and runs the unchanged mem_pestat_from_counts.
+ *
+ * Exact: the counts are integers, and integer addition is associative and
+ * commutative, so the summed histogram and totals equal the serial ones no
+ * matter how kt_for cut the pairs into items or which thread ran which item.
+ * kt_for items start on even reads (kthread.cpp), so an item never splits a
+ * pair; `n & ~1` drops a trailing unpaired read exactly as the serial
+ * `i < n >> 1` loop does.
+ *
+ * The context lives on the caller's stack and reaches the workers through
+ * kt_for_nt's data pointer. During the pass, worker tid writes only slot tid
+ * (its histogram and its pestat_slot_t) and every worker only reads
+ * regs/opt, which nothing writes during the pass. kt_for returns after every
+ * worker has signalled completion under the pool mutex, which orders their
+ * slot writes before the summing reads. The histograms are allocated per call (once per
+ * chunk; 4 * (max_ins + 1) * 8 bytes = 320 kB per thread at the default
+ * max_ins) and zeroed lazily by the worker that first uses a slot, so a thread
+ * that ran no item costs nothing and is skipped by the sum. */
+
+/* Per-worker totals. A worker counts each item's totals in locals and adds
+ * them here once per item, so neighbouring slots sharing a cache line cost
+ * nothing measurable. */
+typedef struct {
+    int64_t total[4];       /* this slot's candidate count per orientation */
+    int used;               /* the slot's histogram has been zeroed this call */
+} pestat_slot_t;
+
+typedef struct {
+    const mem_opt_t *opt;
+    int64_t l_pac;
+    const mem_alnreg_v *regs;
+    int max_ins;
+    int64_t *hist;          /* [n_threads][4][max_ins + 1] */
+    pestat_slot_t *slot;    /* [n_threads] */
+} pestat_par_ctx_t;
+
+/* Past this many bytes of per-thread histograms count serially instead --
+ * reached only with a raised max_ins on very many threads, where the memory is
+ * not worth ~1% of wall. */
+static const size_t kPestatParMaxBytes = (size_t)64 << 20;
+
+static void worker_pestat(void *data, int seq_id, int batch_size, int tid)
+{
+    const pestat_par_ctx_t *c = (const pestat_par_ctx_t *) data;
+    const size_t span = (size_t)c->max_ins + 1;
+    int64_t *h = c->hist + (size_t)tid * 4 * span;
+    pestat_slot_t *sl = &c->slot[tid];
+    if (!sl->used) {
+        memset(h, 0, 4 * span * sizeof(int64_t));
+        sl->used = 1;
+    }
+    int64_t *const cnt[4] = { h, h + span, h + 2 * span, h + 3 * span };
+    int64_t tot[4] = { 0, 0, 0, 0 };   /* counted locally, added to the slot once */
+    mem_pestat_count_pairs(c->opt, c->l_pac, seq_id >> 1, (seq_id + batch_size) >> 1,
+                           c->regs, c->max_ins, cnt, tot);
+    for (int d = 0; d < 4; ++d) sl->total[d] += tot[d];
+}
+
+void mem_pestat_par(const mem_opt_t *opt, int64_t l_pac, int n,
+                    const mem_alnreg_v *regs, mem_pestat_t pes[4], int n_threads)
+{
+    const int nt = n_threads > 0 ? n_threads : 1;
+    const int max_ins = mem_pestat_bound(opt);
+    const size_t span = (size_t)max_ins + 1;
+    if (nt == 1 || (size_t)nt * 4 * span * sizeof(int64_t) > kPestatParMaxBytes) {
+        mem_pestat_bounded(opt, l_pac, n, regs, pes, max_ins);
+        return;
+    }
+
+    pestat_par_ctx_t c;
+    c.opt = opt;
+    c.l_pac = l_pac;
+    c.regs = regs;
+    c.max_ins = max_ins;
+    c.hist = (int64_t *) malloc((size_t)nt * 4 * span * sizeof(int64_t));
+    c.slot = (pestat_slot_t *) calloc((size_t)nt, sizeof(pestat_slot_t));
+    xassert(c.hist != NULL && c.slot != NULL,
+            "out of memory allocating per-thread insert-size histograms");
+    kt_for_nt(worker_pestat, &c, n & ~1, nt);
+
+    int64_t *cnt_buf = (int64_t *) calloc(4 * span, sizeof(int64_t));
+    xassert(cnt_buf != NULL, "out of memory allocating insert-size histogram");
+    int64_t total[4] = { 0, 0, 0, 0 };
+    for (int t = 0; t < nt; ++t) {
+        if (!c.slot[t].used) continue;   /* ran no item */
+        const int64_t *h = c.hist + (size_t)t * 4 * span;
+        for (size_t k = 0; k < 4 * span; ++k) cnt_buf[k] += h[k];
+        for (int d = 0; d < 4; ++d) total[d] += c.slot[t].total[d];
+    }
+    free(c.hist);
+    free(c.slot);
+    int64_t *const cnt[4] = { cnt_buf, cnt_buf + span, cnt_buf + 2 * span, cnt_buf + 3 * span };
+    mem_pestat_from_counts(max_ins, cnt, total, pes);
+    free(cnt_buf);
+}
+
+/* u8 mate-rescue admission (tier selection): src/matesw_u8.h. */
+
+
+int mem_pair(const mem_opt_t *opt, const bntseq_t *bns, const uint8_t *pac, const mem_pestat_t pes[4], bseq1_t s[2], mem_alnreg_v a[2], int id, int *sub, int *n_sub, int z[2], int n_pri[2])
+{
+    /* T5/L3: v and u are pure per-call working buffers -- rebuilt from n=0 every
+     * call, only [0,n) is ever read, and no state survives the return. Making
+     * them thread-local persistent buffers (reset n=0, keep the grown capacity)
+     * removes two malloc/free pairs per read-pair without changing any bytes:
+     * a reset-to-empty vector with retained capacity behaves identically to a
+     * fresh kv_init'd one. The pair64_scratch wrapper frees .a at thread exit
+     * (LSan-clean; see its definition above). */
+    static thread_local pair64_scratch v_buf, u_buf;
+    pair64_v &v = v_buf.v, &u = u_buf.v;
+    int r, i, k, y[4], ret; // y[] keeps the last hit
+    int64_t l_pac = bns->l_pac;
+    /* Bound the retained capacity so one pathological high-cardinality pair does
+     * not pin a large allocation for the worker thread's lifetime. Below the cap
+     * the grown buffer is reused as-is; above it we release and let the next call
+     * re-grow from empty. Capacity-only -- [0,n) content and output are
+     * byte-identical either way. The cap (64Ki entries = 1 MiB per buffer) sits
+     * orders of magnitude above any realistic per-pair candidate count, so the
+     * common path never trims. */
+    const size_t PAIR_SCRATCH_MAX_M = (size_t)1 << 16;
+    if (v.m > PAIR_SCRATCH_MAX_M) { free(v.a); v.a = 0; v.m = 0; }
+    if (u.m > PAIR_SCRATCH_MAX_M) { free(u.a); u.a = 0; u.m = 0; }
+    v.n = 0; u.n = 0;
+    for (r = 0; r < 2; ++r) { // loop through read number
+        for (i = 0; i < n_pri[r]; ++i) {
+            pair64_t key;
+            mem_alnreg_t *e = &a[r].a[i];
+            key.x = e->rb < l_pac? e->rb : (l_pac<<1) - 1 - e->rb; // forward position
+            key.x = (uint64_t)e->rid<<32 | (key.x - bns->anns[e->rid].offset);
+            key.y = (uint64_t)e->score << 32 | i << 2 | (e->rb >= l_pac)<<1 | r;
+            kv_push(pair64_t, v, key);
+        }
+    }
+
+    /* Both sorts in this function run on keys that are pairwise distinct by
+     * construction: v's `y` ends in `i << 2 | strand << 1 | r`, and (i, r) is
+     * distinct per element (score and strand ride along); u's `y` is the
+     * (k, i) pair, pushed at most once per (k, i). So the sorted order is
+     * unique and pdqsort gives the same array as the klib introsort it
+     * replaces (faster on the sort microbench's 9-32 element bucket; measured
+     * whole-aligner in the PR). Tested against ks_introsort_128 in
+     * test/unit/test_pair64_sort.cpp. The strict-order check after each sort
+     * turns a future key change that breaks distinctness into a hard failure
+     * instead of a silently different pairing on ties. */
+    if (v.n > 1) pdqsort_128(v.n, v.a);  // v.a is null when no candidates were pushed; pdqsort_128 forms a + n, UB on a null pointer
+    xassert(pair64_strictly_sorted(v.n, v.a), "mem_pair: candidate keys must be pairwise distinct");
+    y[0] = y[1] = y[2] = y[3] = -1;
+    for (i = 0; i < v.n; ++i) {
+        for (r = 0; r < 2; ++r) { // loop through direction
+            int dir = r<<1 | (v.a[i].y>>1&1), which;
+            if (pes[dir].failed) continue; // invalid orientation
+            which = r<<1 | ((v.a[i].y&1)^1);
+            if (y[which] < 0) continue; // no previous hits
+            for (k = y[which]; k >= 0; --k) { // TODO: this is a O(n^2) solution in the worst case; remember to check if this loop takes a lot of time (I doubt)
+                int64_t dist;
+                int q;
+                double ns;
+                pair64_t *p;
+                if ((v.a[k].y&3) != which) continue;
+                dist = (int64_t)v.a[i].x - v.a[k].x;
+                //printf("%d: %lld\n", k, dist);
+                if (dist > pes[dir].high) break;
+                if (dist < pes[dir].low)  continue;
+                // Guard std==0 (from -I mean,0 or a fixed-insert cohort where
+                // mem_pestat yields std=0): every surviving candidate already has
+                // dist==avg, so ns=0 is the right limit. Without this the divide
+                // is 0/0=NaN, the (int) cast of NaN is UB, and pairing silently
+                // collapses (q=0 for every pair).
+                ns = pes[dir].std > 0. ? (dist - pes[dir].avg) / pes[dir].std : 0.;
+                q = (int)((v.a[i].y>>32) + (v.a[k].y>>32) + .721 * log(2. * erfc(fabs(ns) * M_SQRT1_2)) * opt->a + .499); // .721 = 1/log(4)
+                if (q < 0) q = 0;
+                p = kv_pushp(pair64_t, u);
+                p->y = (uint64_t)k<<32 | i;
+                p->x = (uint64_t)q<<32 | (hash_64(p->y ^ id<<8) & 0xffffffffU);
+            }
+        }
+        y[v.a[i].y&3] = i;
+    }
+    if (u.n) { // found at least one proper pair
+        int tmp = opt->a + opt->b;
+        tmp = tmp > opt->o_del + opt->e_del? tmp : opt->o_del + opt->e_del;
+        tmp = tmp > opt->o_ins + opt->e_ins? tmp : opt->o_ins + opt->e_ins;
+        pdqsort_128(u.n, u.a);   /* unique keys, see above */
+        xassert(pair64_strictly_sorted(u.n, u.a), "mem_pair: pair keys must be pairwise distinct");
+        i = u.a[u.n-1].y >> 32; k = u.a[u.n-1].y << 32 >> 32;
+        z[v.a[i].y&1] = v.a[i].y<<32>>34; // index of the best pair
+        z[v.a[k].y&1] = v.a[k].y<<32>>34;
+        ret = u.a[u.n-1].x >> 32;
+        *sub = u.n > 1? u.a[u.n-2].x>>32 : 0;
+        for (i = (long)u.n - 2, *n_sub = 0; i >= 0; --i)
+            if (*sub - (int)(u.a[i].x>>32) <= tmp) ++*n_sub;
+
+    } else ret = 0, *sub = 0, *n_sub = 0;
+    /* T5/L3: no per-call free -- v/u keep their capacity for reuse across calls;
+     * the pair64_scratch destructor releases .a when the worker thread exits. */
+    return ret;
+}
+
+void mem_aln2sam(const mem_opt_t *opt, const bntseq_t *bns, kstring_t *str, bseq1_t *s, int n, const mem_aln_t *list, int which, const mem_aln_t *m);
+
+#define raw_mapq(diff, a) ((int)(6.02 * (diff) / (a) + .499))
+
+
+/* --extend-csub (PE): estimate the pair score of a competitor pruned before
+ * extension, so the pairing MAPQ raw_mapq(o - subo) reflects it. Each mate contributes
+ * its pruned-competitor SE score, estimated from the dropped chain weight scaled by that
+ * mate's OBSERVED per-base score rate (score/span). Note this is deliberately gentler
+ * than the all-match upper bound (weight * a) that mem_seed_capped_sub uses on the SE
+ * side: a pair score is the sum of two such estimates, so the generous bound would
+ * overstate subo roughly twice over. The sum is clamped strictly below o, so q_pe drops
+ * proportionally to a near-tie rather than being forced to 0.
+ * Returns a floor for subo, or 0 to leave subo unchanged. */
+int mem_capped_pair_subo(const mem_alnreg_v a[2], const int z[2], int o)
+{
+    long est = 0;
+    for (int i = 0; i < 2; i++) {
+        if (a[i].capped_w <= 0 || z[i] < 0 || (size_t)z[i] >= a[i].n) continue;
+        const mem_alnreg_t *p = &a[i].a[z[i]];
+        int span = p->qe - p->qb;
+        if (span > 0 && p->score > 0)
+            est += (long)a[i].capped_w * p->score / span;
+    }
+    if (est <= 0) return 0;
+    if (est > (long)o - 1) est = (long)o - 1;   /* clamp: never force q_pe to 0 */
+    return (int)est;
+}
+
+
+/* mem_sam_pe_batch_pre answers the rescue skip sets of a mate list through a sorted copy of its rb
+ * values when at least this many anchors rescue into a list of at least this many regions (below
+ * that a scan per anchor is cheaper than the sort). Either way gives the same skip sets. The
+ * opt-in BWA_MEM3_DEBUG_RESCUE_SKIP_XCHECK (off by default; on in CI's debug-macro build) takes
+ * the sorted path for every list, so its cross-check covers the probe too. */
+#ifdef BWA_MEM3_DEBUG_RESCUE_SKIP_XCHECK
+static const size_t MATESW_SKIP_INDEX_MIN_ANCHORS = 1;
+static const size_t MATESW_SKIP_INDEX_MIN_REGS = 1;
+#else
+static const size_t MATESW_SKIP_INDEX_MIN_ANCHORS = 8;
+static const size_t MATESW_SKIP_INDEX_MIN_REGS = 16;
+#endif
+
+int mem_sam_pe_batch_pre(const mem_opt_t *opt, const bntseq_t *bns,
+                         const uint8_t *pac, const mem_pestat_t pes[4],
+                         uint64_t id, bseq1_t s[2], mem_alnreg_v a[2],
+                         mem_cache *mmc, int64_t &pcnt, int32_t &gcnt,
+                         int32_t &maxRefLen, int32_t &maxQerLen,
+                         int tid)
+{
+    //uint8_t *seqBufRef = mmc->seqBufLeftRef[tid*CACHE_LINE];
+    //uint8_t *seqBufQer = mmc->seqBufLeftQer[tid*CACHE_LINE];
+    // int64_t *wsize_buf = &(mmc->wsize_buf[tid]);
+
+    //SeqPair *seqPairArray = mmc->seqPairArrayLeft128[tid];
+    //int32_t *gar = (int32_t*) (mmc->seqPairArrayAux[tid]);
+    // int64_t *wsize = &(mmc->wsize[tid]);
+    
+    int i, j, n_aa[2];
+    kstring_t str;
+    mem_aln_t h[2], g[2];
+    // int tid = omp_get_thread_num();
+    
+    str.l = str.m = 0; str.s = 0;
+    memset(h, 0, sizeof(mem_aln_t) * 2);
+    memset(g, 0, sizeof(mem_aln_t) * 2);
+    n_aa[0] = n_aa[1] = 0;
+    
+    if (!(opt->flag & MEM_F_NO_RESCUE)) { // then perform SW for the best alignment
+        mem_alnreg_v b[2];
+        kv_init(b[0]); kv_init(b[1]);
+        for (i = 0; i < 2; ++i)
+            for (j = 0; j < a[i].n; ++j)
+                if (a[i].a[j].score >= a[i].a[0].score  - opt->pen_unpaired)
+                    kv_push(mem_alnreg_t, b[i], a[i].a[j]);
+
+        // NEW, batching
+        for (i = 0; i < 2; ++i) {
+            /* Many anchors against one long mate list (a repeat): sort the list's rb values once
+             * and answer each anchor's skip set with four binary searches instead of a scan. */
+            const size_t n_anchor = std::min((size_t)b[i].n, (size_t)std::max(opt->max_matesw, 0));
+            const bool indexed = n_anchor >= MATESW_SKIP_INDEX_MIN_ANCHORS
+                              && a[!i].n >= MATESW_SKIP_INDEX_MIN_REGS
+                              && rescue_skip_reuse_enabled();
+            static thread_local std::vector<int64_t> mate_rb;
+            if (indexed) {
+                mate_rb.resize(a[!i].n);
+                for (size_t k = 0; k < a[!i].n; ++k) mate_rb[k] = a[!i].a[k].rb;
+                std::sort(mate_rb.begin(), mate_rb.end());
+            }
+            for (j = 0; j < b[i].n && j < opt->max_matesw; ++j) {
+                int known_skip = -1;
+                if (indexed) {
+                    mem_matesw_skip_query_t q;
+                    mem_matesw_skip_query_init(bns->l_pac, b[i].a[j].rb, pes, &q);
+                    known_skip = (int)mem_matesw_skip_probe(&q, mate_rb.data(), mate_rb.size());
+                }
+                int64_t val = mem_matesw_batch_pre(opt, bns, pac, pes, &b[i].a[j],
+                                                   s[!i].l_seq, (uint8_t*)s[!i].seq,
+                                                   opt->meth_mode ? s[!i].meth_orig_seq : NULL,
+                                                   &a[!i], mmc, pcnt, gcnt,
+                                                   maxRefLen, maxQerLen, tid,
+                                                   opt->meth_mode ? i : -1, known_skip);
+
+                pcnt = val;
+                gcnt += 4;
+            }
+        }       
+        free(b[0].a); free(b[1].a);
+    }
+    
+    return 1;
+}
+
+static inline void revseq(int l, uint8_t *s)
+{
+    int i, t;
+    for (i = 0; i < l>>1; ++i)
+        t = s[i], s[i] = s[l - 1 - i], s[l - 1 - i] = t;
+}
+
+/* Task 5: Read the BWAMEM3_METH_BATCHED_RESCUE escape hatch once. Default ON
+ * (batched meth mate rescue). Set to "0" to force the legacy scalar ksw_align2
+ * rescue path (used by the regression to A/B the same binary). Only consulted
+ * under opt->meth_mode; the non-meth path is unaffected. */
+static bool meth_batched_rescue_enabled()
+{
+    static const bool enabled = []() {
+        /* Default ON: meth mate rescue runs on the batched SIMD kswv path,
+         * which scores the rescued mate under its read#-derived bisulfite matrix
+         * (one SW per rescue). Set BWAMEM3_METH_BATCHED_RESCUE=0 to force the
+         * scalar ksw_align2 path (same single matrix; slower, used to A/B for
+         * parity). */
+        const char *e = getenv("BWAMEM3_METH_BATCHED_RESCUE");
+        return !(e != NULL && strcmp(e, "0") == 0);
+    }();
+    return enabled;
+}
+
+/* Whether the RUNNING SIMD tier implements the kswv freed-cell override. Only
+ * the NEON, AVX2, and AVX-512BW kernel bodies do; on sse41/sse42/avx the
+ * mat-aware kswv ctor reports needsScalar() for any freed-cell matrix (see
+ * kswv.cpp's `freed_simd_supported`). This must be a RUNTIME query, not a
+ * compile-time `#if`: bwamem_pair.cpp is a non-kernel TU compiled once at
+ * BASELINE_ARCH, while make_kswv dispatches to a per-tier kernel chosen at
+ * runtime (and downgradable via BWAMEM3_FORCE_TIER), so the two need not agree.
+ * Cached because the callers below sit in per-pair loops; the tier is fixed
+ * once bwamem3_simd_init() has run. */
+static bool meth_freed_cell_tier_supported()
+{
+    static const bool supported = []() {
+        bwamem3_simd_init();          /* idempotent; guarantees the tier is set */
+        const int tier = bwamem3_simd_tier();
+        return tier == BWAMEM3_TIER_AVX2 || tier == BWAMEM3_TIER_AVX512BW
+                || tier == BWAMEM3_TIER_NEON;
+    }();
+    return supported;
+}
+
+/* Whether the current --meth-scoring matrix is expressible by the batched kswv
+ * kernel. The kernel handles exactly what mem_opt_fill_meth_mat produces:
+ * COLLAPSED (conversion cell + its mirror, both freed to +a), GENOMIC (the single
+ * conversion cell freed to +a, rank-1), and NEUTRAL (the single conversion cell
+ * freed to 0). The kernel's freed-cell blend now scores the freed cell to its
+ * matrix value (fr_val), so a single freed cell of ANY value — match (genomic) or
+ * 0 (neutral) — is expressible; only a changed diagonal or a non-mirror multi-cell
+ * matrix forces scalar. Expressibility is therefore purely a tier question: every
+ * scoring mode is batched on a freed-capable tier, and every scoring mode takes
+ * the scalar ksw_align2 rescue on the freed-less x86 tiers. Keep this in lockstep
+ * with mem_opt_fill_meth_mat and the kswv mat-aware ctor. */
+static inline bool meth_scoring_batched_expressible(const mem_opt_t *opt)
+{
+    (void)opt;   /* every mem_opt_fill_meth_mat matrix is kernel-expressible */
+    return meth_freed_cell_tier_supported();
+}
+
+/* Task 5: run the two-phase batched kswv over a contiguous SeqPair slice
+ * pairs[0..slice_pcnt) whose 8-bit pairs occupy [0, slice_pcnt8) and 16-bit
+ * pairs [slice_pcnt8, slice_pcnt). The slice must have MAX_LINE_LEN trailing
+ * headroom (the 16-bit shift writes into pairs[slice_pcnt + MAX_LINE_LEN)).
+ * aln is the shared per-batch result array indexed by SeqPair.regid; seqBufRef
+ * /seqBufQer are the shared (idr/idq-keyed) sequence buffers. This is the exact
+ * body of the pre-Task-5 mem_sam_pe_batch, hoisted verbatim so the non-meth
+ * call (one slice = the whole batch) stays byte-identical. */
+static void mem_sam_pe_batch_run(Ikswv *pwsw, SeqPair *pairs,
+                                 uint8_t *seqBufRef, uint8_t *seqBufQer,
+                                 kswr_t *aln, int64_t slice_pcnt,
+                                 int64_t slice_pcnt8, int nthreads,
+                                 int64_t n_banded = 0, RescueBandBatch *band = NULL,
+                                 bool p1_band_any = false)
+{
+    // Shift 16-bit
+    for (int i=0; i<slice_pcnt-slice_pcnt8; i++)
+        pairs[slice_pcnt + MAX_LINE_LEN - 1 - i] = pairs[slice_pcnt-i-1];
+
+    /* Exact banded rescue (rescue_band.h): the first n_banded 8-bit pairs are hull parents whose
+     * pass 0 runs as banded DP jobs instead of kswv; it fills their aln[regid] exactly as kswv
+     * would, so the post-processing below treats every pair alike. Their pass 1 is banded too
+     * where that is cheaper (take_pass1), and runs through kswv otherwise. p1_band_any extends the
+     * banded pass 1 to every other 8-bit pair; the caller sets it only for a scoring the band
+     * kernels take (band's set_scoring, under --meth with the group's matrix), which the band's
+     * exactness argument needs (a banded parent implies it). band is this tid's batch; non-NULL
+     * whenever n_banded > 0 or p1_band_any. */
+    const bool timed = g_rescue_prune_stats.on;
+    uint64_t t0 = timed ? rescue_now_ns() : 0;
+    pwsw->getScores8(pairs + n_banded, seqBufRef, seqBufQer, aln, slice_pcnt8 - n_banded, nthreads, 0);
+    pwsw->getScores16(pairs + slice_pcnt8 + MAX_LINE_LEN, seqBufRef, seqBufQer,
+                      aln, slice_pcnt-slice_pcnt8, nthreads, 0);
+    if (timed) { uint64_t t1 = rescue_now_ns(); t_rescue_prune_stats.ns_k0 += t1 - t0; t0 = t1; }
+    if (n_banded > 0) {
+        band->run_pass0(pairs, (int)n_banded, seqBufRef, seqBufQer, aln, pwsw);
+        if (timed) { uint64_t t1 = rescue_now_ns(); t_rescue_prune_stats.ns_band += t1 - t0; t0 = t1; }
+    }
+
+    // Post-processing
+    int pos = 0, pos8 = 0, pos16 = 0;
+    for (int i=0; i<slice_pcnt8; i++)
+    {
+        SeqPair sp = pairs[i];
+        int ind = sp.regid;
+        kswr_t r = aln[ind];
+        int xtra = sp.h0;
+        if ((xtra & KSW_XSTART) == 0 || ((xtra & KSW_XSUBO) && r.score < (xtra & 0xffff))) continue;
+
+        sp.h0 = KSW_XSTOP | r.score;
+        sp.len2 = r.qe + 1;
+        uint8_t *qs = seqBufQer + sp.idq;
+        uint8_t *rs = seqBufRef + sp.idr;
+        revseq(r.qe + 1, qs); revseq(r.te + 1, rs);
+        if ((i < n_banded || p1_band_any) && band->take_pass1(sp, r, i < n_banded, seqBufRef, seqBufQer)) continue;
+        pairs[pos++] = sp;
+        pos8 ++;
+    }
+
+    int id = slice_pcnt8 + MAX_LINE_LEN;
+    for (int i=0; i<slice_pcnt-slice_pcnt8; i++)
+    {
+        SeqPair sp = pairs[i + id];
+        int ind = sp.regid;
+        kswr_t r = aln[ind];
+        int xtra = sp.h0;
+        if ((xtra & KSW_XSTART) == 0 || ((xtra & KSW_XSUBO) && r.score < (xtra & 0xffff))) continue;
+
+        sp.h0 = KSW_XSTOP | r.score;
+        sp.len2 = r.qe + 1;
+        uint8_t *qs = seqBufQer + sp.idq;
+        uint8_t *rs = seqBufRef + sp.idr;
+        revseq(r.qe + 1, qs); revseq(r.te + 1, rs);
+        pairs[pos++] = sp;
+        pos16 ++;
+    }
+
+    int pcnt2 = pos;
+    assert(pos8 + pos16 == pcnt2);
+    (void) pcnt2;
+
+    if (timed) t0 = rescue_now_ns();
+    pwsw->getScores16(pairs + pos8, seqBufRef, seqBufQer, aln, pos16, nthreads, 1);
+    pwsw->getScores8(pairs, seqBufRef, seqBufQer, aln, pos8, nthreads, 1);
+    if (timed) { uint64_t t1 = rescue_now_ns(); t_rescue_prune_stats.ns_k1 += t1 - t0; t0 = t1; }
+    if (n_banded > 0 || p1_band_any) {
+        band->run_pass1(seqBufRef, seqBufQer, aln, pwsw);
+        if (timed) t_rescue_prune_stats.ns_b1 += rescue_now_ns() - t0;
+    }
+}
+
+// This function is equivalent to align2() for axv512
+int mem_sam_pe_batch(const mem_opt_t *opt, mem_cache *mmc,
+                     int64_t &pcnt, int64_t &pcnt8, kswr_t *aln,
+                     int32_t maxRefLen, int32_t maxQerLen, int tid)
+{
+    uint8_t *seqBufRef = mmc->seqBufLeftRef[tid*CACHE_LINE];
+    uint8_t *seqBufQer = mmc->seqBufLeftQer[tid*CACHE_LINE];
+
+    SeqPair *seqPairArray = mmc->seqPairArrayLeft128[tid];
+
+#if DEBUG    // orig function from bwa-mem -- for debugging purpose. Disabled by default.
+    // uint64_t tim = __rdtsc();
+    SeqPair sp;
+    for (int i=0; i<pcnt; i++) {
+        sp = seqPairArray[i];
+        int xtra = sp.h0;
+        uint8_t *qs = seqBufQer + sp.idq;
+        uint8_t *rs = seqBufRef + sp.idr;
+        aln[i] = ksw_align2(sp.len2, qs, sp.len1, rs, 5,
+                            opt->mat, opt->o_del, opt->e_del,
+                            opt->o_ins, opt->e_ins, xtra, 0);
+    }
+    // tprof[SAM2][0] += __rdtsc() - tim;
+
+#else   // avx512, vectorized function
+
+    for (int i=0; i<pcnt; i++) {
+        kswr_t *r = &aln[i];
+        r->tb = r->qb = -1;
+    }
+
+    /* The per-batch band plans recorded by mem_matesw_batch_pre are consumed here; drop them
+     * whichever path returns (the buffers keep their capacity). */
+    struct band_reset_guard {
+        RescueBandBatch *b;
+        ~band_reset_guard() { if (b) b->reset(); }
+    } band_reset{mmc->rescue_band[tid]};
+
+    int nthreads = 1; // no multi-threading here
+
+    /* Task 5: under --meth (batched rescue enabled), partition the enqueued
+     * mate-rescue pairs by bisulfite hypothesis (OT/OB) and run the kernel once
+     * per group with the matching mat-aware kswv object. mat_ot frees C->T (top
+     * strand), mat_ob frees G->A (bottom strand); make_kswv installs the
+     * freed-cell override for each, so the batched score equals the scalar
+     * ksw_align2 score with the asymmetric matrix. Non-meth and the env-OFF
+     * escape hatch fall through to the single-object path below, byte-identical
+     * to the pre-Task-5 code. */
+    if (opt->meth_mode && meth_batched_rescue_enabled()
+            && meth_scoring_batched_expressible(opt)) {
+        // Scratch slice (Right128 is free here; sort_classify only used it as
+        // a transient and the final layout lives in Left128). Sized
+        // wsize_pair + MAX_LINE_LEN, which comfortably holds one group plus
+        // the 16-bit shift headroom (a group is <= pcnt <= wsize_pair pairs).
+        SeqPair *scratch = mmc->seqPairArrayRight128[tid];
+
+        auto pwsw_ot = make_kswv(opt->o_del, opt->e_del, opt->o_ins, opt->e_ins,
+                                 opt->a, -1*opt->b, nthreads,
+                                 maxRefLen, maxQerLen, opt->mat_ot);
+        auto pwsw_ob = make_kswv(opt->o_del, opt->e_del, opt->o_ins, opt->e_ins,
+                                 opt->a, -1*opt->b, nthreads,
+                                 maxRefLen, maxQerLen, opt->mat_ob);
+        // The batched kernel expresses exactly the matrices mem_opt_fill_meth_mat
+        // produces: GENOMIC (one freed cell to +a), NEUTRAL (one freed cell to 0),
+        // and COLLAPSED (the conversion cell PLUS its mirror — a symmetric
+        // (i,j)/(j,i) pair). The freed-less x86 tiers never reach here —
+        // meth_scoring_batched_expressible() gates this branch on the running
+        // tier — so needsScalar() is always false. Guard it at RUNTIME rather
+        // than with a bare assert(): under NDEBUG assert is a no-op, which would
+        // let a future unsupported matrix run the batched kernel and silently
+        // mis-score. Fail loudly instead — this can only fire on a programming
+        // error in mem_opt_fill_meth_mat (a matrix that is neither a single freed
+        // cell nor a mirror pair) or a tier gate that drifted out of lockstep
+        // with the kswv mat-aware ctor.
+        if (pwsw_ot->needsScalar() || pwsw_ob->needsScalar())
+            err_fatal(__func__,
+                      "meth mate-rescue matrix not expressible by the batched kernel "
+                      "(neither a single freed cell nor a collapsed mirror pair)");
+
+        /* Run-constant (rescue_run): the length sort (with --rescue-kmer or pruning) and --meth
+         * banding, both passes (rescue_band_meth_on, at a scoring the band kernels take). */
+        const rescue_run_t &run = rescue_run(opt);
+        const bool meth_sort = run.record_narrow;
+        const rb_scoring &meth_band_sc = run.band_sc;
+        const bool meth_band = rescue_band_meth_on(opt, run.prunes) && meth_band_sc.valid();
+        // hyp == 1 -> OT (mat_ot / pwsw_ot); hyp == 0 -> OB (mat_ob / pwsw_ob).
+        // -1 (non-meth) cannot occur here: every enqueued pair under meth_mode
+        // was tagged with a real hypothesis in mem_matesw_batch_pre. Process
+        // each group in the shared scratch buffer one at a time; aln[] is keyed
+        // by regid and seqBuf* by idr/idq, so each pair is scored exactly once
+        // regardless of grouping.
+        int64_t scored = 0;
+        for (int hyp = 1; hyp >= 0; --hyp) {
+            /* This group's pairs, 8-bit first, length-sorted (--rescue-kmer and exact pruning, as
+             * in the non-meth path below: otherwise the narrowed windows sit mixed with full ones
+             * inside each SIMD group, paying the scan cost without collecting the saving; like the
+             * non-meth sort it covers the whole group, pairs pruning left at full length included
+             * (over the hit gate, N); the --meth pruning figures (rescue_prune_cost_ok) are whole
+             * runs with it), then the group's banded parents first (keyed by regid, which _pre bound
+             * across both groups; _pre plans --meth parents only where rescue_band_meth_on holds, as
+             * here). The batch is not created here: one that does not exist yet has no plans. */
+            const RescueBandBatch *pb = meth_band ? mmc->rescue_band[tid] : NULL;
+            int64_t group_pcnt8 = 0, group_banded = 0;
+            const int64_t group_pcnt =
+                matesw_order(seqPairArray, pcnt, hyp, meth_sort, pb != NULL && pb->has_plans(),
+                             [pb](int regid) { return pb->banded(regid); }, scratch,
+                             &group_pcnt8, &group_banded);
+            scored += group_pcnt;
+            if (group_pcnt == 0) continue;
+
+            /* Banding for this group (rescue_band_meth_on): the band kernels score with the group's
+             * matrix (rb_scoring::set_matrix), its banded parents come first (above), pass 1
+             * follows, and the round-2 / guard fallbacks run through this group's kswv object. */
+            RescueBandBatch *gband = NULL;
+            if (meth_band) {
+                rb_scoring gsc = meth_band_sc;
+                gsc.set_matrix(hyp == 1 ? opt->mat_ot : opt->mat_ob);
+                gband = &matesw_band(mmc, tid);
+                band_reset.b = gband;
+                gband->set_scoring(gsc);
+            }
+            Ikswv *pwsw = (hyp == 1) ? pwsw_ot.get() : pwsw_ob.get();
+            mem_sam_pe_batch_run(pwsw, scratch, seqBufRef, seqBufQer,
+                                 aln, group_pcnt, group_pcnt8, nthreads, group_banded, gband, gband != NULL);
+        }
+        // Release-safe invariant guard: the OT/OB partition must cover every
+        // enqueued pair. A pair tagged with a hypothesis outside {0,1} would be
+        // skipped by both groups, leaving its aln[] entry uninitialized for
+        // mem_matesw_batch_post to read. The assert in mem_matesw_batch_pre
+        // catches this in debug; fail loud under NDEBUG too rather than emit a
+        // silently mis-scored rescue.
+        if (scored != pcnt)
+            err_fatal(__func__,
+                      "batched meth rescue partition missed %ld of %ld pairs "
+                      "(a pair carried a hypothesis outside {OT,OB})",
+                      (long)(pcnt - scored), (long)pcnt);
+        return 1;
+    }
+
+    auto pwsw = make_kswv(opt->o_del, opt->e_del, opt->o_ins, opt->e_ins,
+                          opt->a, -1*opt->b, nthreads,
+                          maxRefLen, maxQerLen);
+
+    const rescue_run_t &run = rescue_run(opt);
+    /* The length sort, then the banded parents first (matesw_order), gathered into Right128
+     * (free here, sized like Left128). sort_classify has laid the batch out 8-bit first, so the
+     * gather keeps the 8/16-bit split at pcnt8. Left128 keeps the enqueue order: nothing after this
+     * reads it in scoring order (results are keyed by regid). */
+    RescueBandBatch *pband = band_reset.b;
+    const bool part = pband != NULL && pband->has_plans();
+    int64_t n_banded = 0;
+    SeqPair *pairs = seqPairArray;
+    if (run.record_narrow || part) {
+        pairs = mmc->seqPairArrayRight128[tid];
+        int64_t n8 = 0;
+        const int64_t m = matesw_order(seqPairArray, pcnt, MATESW_ANY_HYP, run.record_narrow, part,
+                                       [pband](int regid) { return pband->banded(regid); }, pairs,
+                                       &n8, &n_banded);
+        xassert(m == pcnt && n8 == pcnt8, "mem_sam_pe_batch: pcnt8 disagrees with the batch's 8-bit pair count");
+    }
+
+    /* Banded pass 1 beyond the banded parents: needs a scoring the band kernels take (its band bound
+     * is derived for any of them) and non-meth (this batch's kswv and band scoring are symmetric;
+     * --meth bands both passes per OT/OB group above. This point is also reached under --meth when the
+     * batched meth rescue is off, where pruning's
+     * length sort above may still run: it changes no result) -- both part of rescue_band_runs,
+     * which also keeps BWA3_RESCUE_PRUNE=0 the whole pre-pruning path -- and the banding path (a
+     * NEON or AVX2 band kernel; off under BWA3_RESCUE_BAND=0). It does not depend on pruning's
+     * cost gate: the pass-1 band comes from the pass-0 result alone. */
+    const bool p1_band_any = run.band_runs && rescue_band_enabled();
+    if (p1_band_any) band_reset.b = &matesw_band(mmc, tid);   // pass 1 needs a batch even with no plan
+    if (band_reset.b) band_reset.b->set_scoring(run.band_sc);
+    mem_sam_pe_batch_run(pwsw.get(), pairs, seqBufRef, seqBufQer,
+                         aln, pcnt, pcnt8, nthreads, n_banded, band_reset.b, p1_band_any);
+
+#endif
+
+    return 1;
+}
+
+/* Resolve half of mem_sam_pe_batch_post (below): mate rescue over the batched
+ * kswv results plus the full pairing decision, with SAM/BAM emission left to
+ * the caller. Provided so external callers can drive the batched SIMD
+ * mate-rescue kernel and then emit however they like. As of this commit it is
+ * NOT a separate copy: mem_sam_pe_batch_post calls it for its resolve half and
+ * then only emits, so the two share this one implementation and cannot drift.
+ *
+ * Computes the resolve half of mem_sam_pe_batch_post -- byte-identical to the
+ * former scalar mem_pair_resolve in non-meth mode; under --meth the PE MAPQ
+ * follows the current hardened path (folds each end's second-best SE hit into
+ * the pair MAPQ), so it differs from the removed scalar resolver there.
+ *
+ * See bwamem.h for the full out-param contract. In brief: n_pri[] is always
+ * set; q_se[] is valid only when *paired_out == 1, and z[] is valid only when
+ * *paired_out == 1 (mem_pair may modify z before the no-pairing / is_multi
+ * early returns, which leave *paired_out == 0), so callers must gate both
+ * arrays on *paired_out. On *paired_out == 0 the caller takes the
+ * no-pairing emission path and owns the proper-pair 0x2 FLAG bit itself, as
+ * mem_sam_pe_batch_post does. */
+int mem_pair_resolve_batch_post(const mem_opt_t *opt, const bntseq_t *bns,
+                                const uint8_t *pac, const mem_pestat_t pes[4],
+                                uint64_t id, bseq1_t s[2], mem_alnreg_v a[2],
+                                kswr_t **myaln, mem_cache *mmc, int32_t &gcnt, int tid,
+                                int n_pri[2], int z[2], int q_se[2],
+                                int *extra_flag_out, int *paired_out)
+{
+    extern int mem_mark_primary_se(const mem_opt_t *opt, int n, mem_alnreg_t *a, int64_t id);
+    extern void mem_seed_capped_sub(mem_alnreg_v *a, int match_a);
+    extern int mem_approx_mapq_se(const mem_opt_t *opt, const mem_alnreg_t *a);
+    #if MATE_SORT
+    extern void sort_alnreg_re(int n, mem_alnreg_t* a);
+    extern void sort_alnreg_score(int n, mem_alnreg_t* a);
+    /* D3 (--meth, PR-6): dedup-only call (query = 0, no patch SW) — matrix
+     * unused, opt->mat default correct; asymmetric scoring is in
+     * mem_matesw_batch_post's scalar fallback. */
+    #endif
+
+    int32_t *gar = (int32_t*) mmc->seqPairArrayAux[tid];
+
+    int n = 0, i, j, o, subo, n_sub, extra_flag = 1;
+
+    *paired_out = 0;
+    *extra_flag_out = extra_flag;
+
+    if (!(opt->flag & MEM_F_NO_RESCUE)) { // then perform SW for the best alignment
+        mem_alnreg_v b[2];
+        kv_init(b[0]); kv_init(b[1]);
+        for (i = 0; i < 2; ++i)
+            for (j = 0; j < a[i].n; ++j)
+                if (a[i].a[j].score >= a[i].a[0].score  - opt->pen_unpaired)
+                    kv_push(mem_alnreg_t, b[i], a[i].a[j]);
+
+        for (int l=0; l<a[0].n; l++)
+            a[0].a[l].flg = 0;
+        for (int l=0; l<a[1].n; l++)
+            a[1].a[l].flg = 0;
+
+        #if MATE_SORT
+        for (i = 0; i < 2; ++i) {
+            sort_alnreg_re(a[!i].n, a[!i].a);
+            int val = 0, swcount = 0;
+            for (j = 0; j < b[i].n && j < opt->max_matesw; ++j) {
+                /* D3 (--meth): original mate bases (ms_orig). rmat is vestigial —
+                 * under --meth `mat` is consulted on neither path: the batched
+                 * kswv result was scored in-kernel via the per-pair sp.meth_hyp
+                 * (set in mem_matesw_batch_pre), and the scalar index==-1 fallback
+                 * derives its matrix from the mate's own read# chemistry
+                 * (mate_meth_ot ^ is_rev). So rmat is dead code under --meth. */
+                const char  *ms_orig = opt->meth_mode ? s[!i].meth_orig_seq : NULL;
+                const int8_t *rmat    = opt->meth_mode
+                    ? mem_opt_meth_mat(opt, !b[i].a[j].meth_hypothesis) : NULL;
+                val = mem_matesw_batch_post(opt, bns, pac, pes, &b[i].a[j],
+                                                s[!i].l_seq, (uint8_t*)s[!i].seq,
+                                                &a[!i], myaln, gcnt, gar, mmc, tid,
+                                                ms_orig, rmat, opt->meth_mode ? i : -1);
+                n += val;
+                swcount += val;
+                gcnt += 4;
+            }
+            if (swcount > 0) {
+                mem_alnreg_v* ma = &a[!i];
+                ma->n = mem_sort_dedup_patch(opt, 0, 0, 0, ma->n, ma->a);
+            }
+            else {
+                sort_alnreg_score(a[!i].n, a[!i].a);
+            }
+        }
+        #else
+        for (i = 0; i < 2; ++i) {
+            /* a[!i] is modified only by the calls below, so one state tracks it
+             * across them (see mem_matesw_batch_post). It starts unknown: the
+             * array as the extension stage left it is not known to be a fixed point. */
+            mem_rescue_dedup_state_t ma_dedup_state = {0, -1, 0};
+            /* a[!i] is still the list mem_sam_pe_batch_pre scanned (nothing between the halves
+             * touches a[], and b[] and the loop bounds are the same, so anchor gcnt / 4 is the
+             * same anchor) until a call returns nonzero: only such a call inserts into or dedups
+             * a[!i]. Until then the anchor's skip set is the one _pre recorded
+             * (BWA3_RESCUE_SKIP_REUSE=0 scans instead). */
+            bool ma_unchanged = rescue_skip_reuse_enabled();
+            for (j = 0; j < b[i].n && j < opt->max_matesw; ++j) {
+                /* D3 (--meth, PR-6, B3): see MATE_SORT branch above. */
+                const char  *ms_orig = opt->meth_mode ? s[!i].meth_orig_seq : NULL;
+                const int8_t *rmat    = opt->meth_mode
+                    ? mem_opt_meth_mat(opt, !b[i].a[j].meth_hypothesis) : NULL;
+                const int known_skip = ma_unchanged && (gcnt >> 2) < mmc->rescue_skip_set_cap[tid]
+                                     ? (int)mmc->rescue_skip_set[tid][gcnt >> 2] : -1;
+                int val = mem_matesw_batch_post(opt, bns, pac, pes, &b[i].a[j],
+                                                s[!i].l_seq, (uint8_t*)s[!i].seq,
+                                                &a[!i], myaln, gcnt, gar, mmc, tid,
+                                                ms_orig, rmat, opt->meth_mode ? i : -1,
+                                                &ma_dedup_state, known_skip);
+                if (val) ma_unchanged = false;
+                n += val;
+                gcnt += 4;
+            }
+        }
+        #endif
+        free(b[0].a); free(b[1].a);
+    }
+
+    n_pri[0] = mem_mark_primary_se(opt, a[0].n, a[0].a, id<<1|0);
+    n_pri[1] = mem_mark_primary_se(opt, a[1].n, a[1].a, id<<1|1);
+
+    #if V17
+    if (opt->flag & MEM_F_PRIMARY5) {
+        mem_reorder_primary5(opt->T, &a[0]);
+        mem_reorder_primary5(opt->T, &a[1]);
+    }
+    #endif
+
+    /* --extend-csub: seed each end's primary competitor score from the chains the
+     * cap/gate dropped, before pairing/MAPQ below reads csub. No-op when off. */
+    mem_seed_capped_sub(&a[0], opt->a);
+    mem_seed_capped_sub(&a[1], opt->a);
+
+    if (opt->flag & MEM_F_NOPAIRING) { *extra_flag_out = extra_flag; return n; }
+
+    // pairing single-end hits
+    if (!(n_pri[0] && n_pri[1] &&
+          (o = mem_pair(opt, bns, pac, pes, s, a, id, &subo, &n_sub, z, n_pri)) > 0)) {
+        *extra_flag_out = extra_flag;
+        return n;
+    }
+
+    int is_multi[2], q_pe, score_un;
+    // check if an end has multiple hits even after mate-SW
+    for (i = 0; i < 2; ++i) {
+        for (j = 1; j < n_pri[i]; ++j)
+            if (a[i].a[j].secondary < 0 && a[i].a[j].score >= opt->T) break;
+        is_multi[i] = j < n_pri[i]? 1 : 0;
+    }
+    if (is_multi[0] || is_multi[1]) { *extra_flag_out = extra_flag; return n; } // TODO: in rare cases, the true hit may be long but with low score
+
+    // compute mapQ for the best SE hit
+    score_un = a[0].a[0].score + a[1].a[0].score - opt->pen_unpaired;
+    subo = subo > score_un? subo : score_un;
+    if (opt->extend_csub) { int fl = mem_capped_pair_subo(a, z, o); if (fl > subo) subo = fl; }
+    {
+        /* Meth PE MAPQ hardening (dragmap-style, cf. minibwa r404): fold each
+         * end's SECOND-best single-end hit into the pair MAPQ so a repeat on
+         * either end deflates confidence even when one paired alignment looks
+         * clean. Meth-gated so non-meth PE MAPQ is byte-identical. */
+        int qdiff = o - subo;
+        if (opt->meth_mode) {
+            int se2_0 = (n_pri[0] > 1) ? a[0].a[1].score : 0;
+            int se2_1 = (n_pri[1] > 1) ? a[1].a[1].score : 0;
+            int cap = o + 4 * opt->a - (se2_0 + se2_1);
+            if (qdiff > cap) qdiff = cap;
+        }
+        if (qdiff < 0) qdiff = 0;
+        q_pe = raw_mapq(qdiff, opt->a);
+    }
+
+    if (n_sub > 0) q_pe -= (int)(4.343 * log(n_sub+1) + .499);
+    if (q_pe < 0) q_pe = 0;
+    if (q_pe > 60) q_pe = 60;
+
+    q_pe = (int)(q_pe * (1. - .5 * (a[0].a[0].frac_rep + a[1].a[0].frac_rep)) + .499);
+
+    // the following assumes no split hits
+    if (o > score_un) { // paired alignment is preferred
+        mem_alnreg_t *c[2];
+        c[0] = &a[0].a[z[0]]; c[1] = &a[1].a[z[1]];
+        for (i = 0; i < 2; ++i) {
+            if (c[i]->secondary >= 0)
+                c[i]->sub = a[i].a[c[i]->secondary].score, c[i]->secondary = -2;
+            q_se[i] = mem_approx_mapq_se(opt, c[i]);
+        }
+
+        q_se[0] = q_se[0] > q_pe? q_se[0] : q_pe < q_se[0] + 40? q_pe : q_se[0] + 40;
+        q_se[1] = q_se[1] > q_pe? q_se[1] : q_pe < q_se[1] + 40? q_pe : q_se[1] + 40;
+        extra_flag |= 2;
+
+        // cap at the tandem repeat score
+        q_se[0] = q_se[0] < raw_mapq(c[0]->score - c[0]->csub, opt->a)? q_se[0] : raw_mapq(c[0]->score - c[0]->csub, opt->a);
+        q_se[1] = q_se[1] < raw_mapq(c[1]->score - c[1]->csub, opt->a)? q_se[1] : raw_mapq(c[1]->score - c[1]->csub, opt->a);
+
+    } else { // the unpaired alignment is preferred
+        z[0] = z[1] = 0;
+        q_se[0] = mem_approx_mapq_se(opt, &a[0].a[0]);
+        q_se[1] = mem_approx_mapq_se(opt, &a[1].a[0]);
+
+    }
+    for (i = 0; i < 2; ++i) {
+        int k = a[i].a[z[i]].secondary_all;
+        if (k >= 0 && k < n_pri[i]) { // switch secondary and primary if both of them are non-ALT
+            xassert(a[i].a[k].secondary_all < 0,
+                    "mem_pair_resolve_batch_post: secondary_all switch target must be a primary");
+            for (j = 0; j < a[i].n; ++j)
+                if (a[i].a[j].secondary_all == k || j == k)
+                    a[i].a[j].secondary_all = z[i];
+            a[i].a[z[i]].secondary_all = -1;
+        }
+    }
+
+    *paired_out = 1;
+    *extra_flag_out = extra_flag;
+    return n;
+}
+
+int mem_sam_pe_batch_post(const mem_opt_t *opt, const bntseq_t *bns,
+                          const uint8_t *pac, const mem_pestat_t pes[4],
+                          uint64_t id, bseq1_t s[2], mem_alnreg_v a[2],
+                          kswr_t **myaln, mem_cache *mmc,
+                          int32_t &gcnt, int tid)
+{
+    extern char **mem_gen_alt(const mem_opt_t *opt, const bntseq_t *bns, const uint8_t *pac,
+                              const mem_alnreg_v *a, int l_query, const char *query,
+                              int **out_hn, const char *meth_orig_query);
+
+    int i, j, z[2], n_pri[2], n_aa[2], q_se[2], extra_flag, paired;
+    kstring_t str;
+    mem_aln_t h[2], g[2], aa[2][2];
+
+    str.l = str.m = 0; str.s = 0;
+    memset(h, 0, sizeof(mem_aln_t) * 2);
+    memset(g, 0, sizeof(mem_aln_t) * 2);
+    n_aa[0] = n_aa[1] = 0;
+
+    /* Resolve half -- mate rescue over the batched kswv results plus the full
+     * pairing decision (mem_mark_primary_se, PRIMARY5, mem_seed_capped_sub,
+     * mem_pair, is_multi, q_pe/q_se, secondary_all switch) -- is shared with the
+     * emission-free mem_pair_resolve_batch_post so that ~180 lines of logic live
+     * in exactly one place; this function only emits. It mutates a[] and returns
+     * the mate-rescue hit count. On the paired path z[]/q_se[]/extra_flag carry
+     * the pairing outputs; on the no-pairing path (paired == 0) only n_pri[] is
+     * valid and this function assembles the proper-pair 0x2 FLAG bit itself. */
+    int n = mem_pair_resolve_batch_post(opt, bns, pac, pes, id, s, a, myaln, mmc,
+                                        gcnt, tid, n_pri, z, q_se, &extra_flag, &paired);
+
+    if (paired) {
+        char **XA[2];
+        int *HN[2] = { 0, 0 };
+        if (!(opt->flag & MEM_F_ALL)) {
+            for (i = 0; i < 2; ++i)
+                XA[i] = mem_gen_alt(opt, bns, pac, &a[i], s[i].l_seq, s[i].seq, &HN[i], s[i].meth_orig_seq);
+        } else XA[0] = XA[1] = 0;
+        // write SAM
+        for (i = 0; i < 2; ++i) {
+            h[i] = mem_reg2aln(opt, bns, pac, s[i].l_seq, s[i].seq, &a[i].a[z[i]], s[i].meth_orig_seq);
+            h[i].mapq = q_se[i];
+
+            h[i].flag |= 0x40<<i | extra_flag;
+            h[i].XA = XA[i]? XA[i][z[i]] : 0;
+            h[i].HN = HN[i]? HN[i][z[i]] : -1;
+            aa[i][n_aa[i]++] = h[i];
+            if (n_pri[i] < a[i].n) { // the read has ALT hits
+                mem_alnreg_t *p = &a[i].a[n_pri[i]];
+                if (p->score < opt->T || p->secondary >= 0 || !p->is_alt) continue;
+                g[i] = mem_reg2aln(opt, bns, pac, s[i].l_seq, s[i].seq, p, s[i].meth_orig_seq);
+                g[i].flag |= 0x800 | 0x40<<i | extra_flag;
+                g[i].XA = XA[i]? XA[i][n_pri[i]] : 0;
+                g[i].HN = HN[i]? HN[i][n_pri[i]] : -1;
+                if (opt->supp_rep_hard_cap > 0 && p->chain_n_hits >= opt->supp_rep_hard_cap)
+                    g[i].mapq = 0; // fg-labs: force repetitive-supp MAPQ to 0
+                aa[i][n_aa[i]++] = g[i];
+            }
+        }
+        for (i = 0; i < n_aa[0]; ++i)
+            mem_aln2sam(opt, bns, &str, &s[0], n_aa[0], aa[0], i, &h[1]);
+
+        if (mem_opt_records_are_bam(opt)) {
+            /* bam1_t path (meth or generic): mem_aln2sam short-circuited into
+             * s->bams, leaving str untouched. Skip the str.s dance. Note this
+             * is NOT opt->bam_mode — --meth without --bam still builds bam1_t
+             * and would hit the `assert(str.s != 0)` below. */
+            s[0].sam = NULL;
+            str.l = 0;
+            for (i = 0; i < n_aa[1]; ++i)
+                mem_aln2sam(opt, bns, &str, &s[1], n_aa[1], aa[1], i, &h[0]);
+            s[1].sam = NULL;
+            free(str.s); str.s = NULL; str.m = 0;
+        } else {
+            /* Hand each mate's kstring buffer straight to s[i].sam (the
+             * writer frees each independently) rather than strdup'ing mate
+             * 1's text and reusing the buffer for mate 2: same bytes, no copy. */
+            assert(str.s != 0);
+            s[0].sam = str.s;
+            str.l = str.m = 0; str.s = 0;
+            for (i = 0; i < n_aa[1]; ++i)
+                mem_aln2sam(opt, bns, &str, &s[1], n_aa[1], aa[1], i, &h[0]);
+            assert(str.s != 0);
+            s[1].sam = str.s;
+        }
+        if (strcmp(s[0].name, s[1].name) != 0) err_fatal(__func__, "paired reads have different names: \"%s\", \"%s\"\n", s[0].name, s[1].name);
+        // free
+        for (i = 0; i < 2; ++i) {
+            free(h[i].cigar); free(g[i].cigar);
+            free(HN[i]);
+            if (XA[i] == 0) continue;
+            for (j = 0; j < a[i].n; ++j) free(XA[i][j]);
+            free(XA[i]);
+        }
+        return n;
+    }
+
+    // No proper pair (MEM_F_NOPAIRING, an end lacks a primary, mem_pair == 0, or
+    // is_multi): emit each end independently. z[]/q_se[] are undefined here, so
+    // this block reads only n_pri[]/a[] and assembles the 0x2 bit on its own.
+    int which[2] = { -1, -1 };
+    for (i = 0; i < 2; ++i) {
+        if (a[i].n) {
+            if (a[i].a[0].score >= opt->T) which[i] = 0;
+            else if (n_pri[i] < a[i].n && a[i].a[n_pri[i]].score >= opt->T)
+                which[i] = n_pri[i];
+        }
+        if (which[i] >= 0) h[i] = mem_reg2aln(opt, bns, pac, s[i].l_seq, s[i].seq, &a[i].a[which[i]], s[i].meth_orig_seq);
+        else h[i] = mem_reg2aln(opt, bns, pac, s[i].l_seq, s[i].seq, 0);
+    }
+    // Proper-pair bit. Which alignment it is derived from -- the top-scoring
+    // region a[0] (both upstreams, the default) or the emitted a[which] (#17,
+    // opt-in via --proper-pair-from-emitted) -- lives in one place so this block
+    // and its verbatim twin cannot drift apart; see mem_proper_pair_extra_flag.
+    if (!(opt->flag & MEM_F_NOPAIRING) && which[0] >= 0 && which[1] >= 0 &&
+        h[0].rid == h[1].rid && h[0].rid >= 0)
+        extra_flag |= mem_proper_pair_extra_flag(opt, bns->l_pac, a, which, pes);
+    // When which[i] >= 0, h[i] is already a[i].a[which[i]] converted; the emit
+    // reuses it rather than running mem_reg2aln (and its global alignment) on
+    // that region again. When which[i] < 0, h[i] is the unmapped record and
+    // nothing is reused.
+    mem_reg2sam_anchored(opt, bns, pac, &s[0], &a[0], 0x41|extra_flag, &h[1], which[0], &h[0]);
+    mem_reg2sam_anchored(opt, bns, pac, &s[1], &a[1], 0x81|extra_flag, &h[0], which[1], &h[1]);
+    if (strcmp(s[0].name, s[1].name) != 0)
+        err_fatal(__func__, "paired reads have different names: \"%s\", \"%s\"\n",
+                  s[0].name, s[1].name);
+
+    free(h[0].cigar); free(h[1].cigar);
+    return n;
+}
+
+
+/* Prefetch the pac[] lines mate rescue will read for one pair (seqs[0..1],
+ * regs[0..1]); worker_sam calls it a couple of pairs ahead. It lives next to
+ * mem_matesw_batch_pre because it mirrors that function's window arithmetic:
+ * change one, check the other (a stale mirror only loses the speedup, since
+ * the hints never change output). mem_matesw_batch_pre fetches, for each
+ * read's anchors, one window per orientation r: [rb + low_r, rb + high_r +
+ * l_mate] or [rb - high_r - l_mate, rb - low_r] in doubled coordinates, all on
+ * the anchor's strand. So every
+ * window of the top anchor lies in [rb - H - l_mate, rb + H + l_mate] with H the
+ * largest high over usable orientations. Those windows are random DRAM misses
+ * (bns_get_seq_into's hottest instructions are its first pac loads), so hint
+ * them a couple of pairs ahead. Only a[0] is covered; secondary anchors within
+ * pen_unpaired are rare. Pure hints: byte-identical. */
+void mem_prefetch_rescue_pac(const bntseq_t *bns, const uint8_t *pac,
+                             const mem_pestat_t pes[4],
+                             const bseq1_t *seqs, const mem_alnreg_v *regs)
+{
+    int64_t H = -1;
+    for (int r = 0; r < 4; ++r)
+        if (!pes[r].failed && pes[r].high > H) H = pes[r].high;
+    if (H < 0) return;
+    const int64_t l_pac = bns->l_pac;
+    for (int k = 0; k < 2; ++k) {
+        if (regs[k].n == 0) continue;
+        const int64_t rb = regs[k].a[0].rb, pad = H + seqs[!k].l_seq;
+        int64_t b = rb - pad, e = rb + pad;
+        /* stay on rb's strand, as the rescue windows do */
+        if (rb < l_pac) { if (b < 0) b = 0; if (e > l_pac) e = l_pac; }
+        else { if (b < l_pac) b = l_pac; if (e > l_pac << 1) e = l_pac << 1; }
+        /* <= 64 lines: a wider span means a loose insert-size model, where
+         * hints would cost more than the misses they hide */
+        if (b >= e || e - b > 64 * 64 * 4) continue;
+        /* reverse strand: [b, e) is [2l - e, 2l - b) on the forward pac, i.e. bns_depos
+         * of both ends (the window is clamped to one strand above) */
+        if (b >= l_pac) { const int64_t fb = (l_pac << 1) - e; e = (l_pac << 1) - b; b = fb; }
+        for (int64_t x = (b >> 2) & ~(int64_t)63, xe = (e - 1) >> 2; x <= xe; x += 64)
+            __builtin_prefetch(pac + x, 0, 1);
+    }
+}
+
+/* The rescue orientations a region at rb needs no SW for, as four intervals of mate rb values (see
+ * mem_matesw_skip_query_t in bwamem.h). For orientation r with window [L, H] = [pes[r].low,
+ * pes[r].high] and t = 2*l_pac - 1:
+ *   r = 0 (same strand,  p2 = m,     p2 >  rb): m in [max(rb + 1, rb + L), rb + H]
+ *   r = 1 (other strand, p2 = t - m, p2 >  rb): m in [t - (rb + H), t - max(rb + 1, rb + L)]
+ *   r = 2 (other strand, p2 = t - m, p2 <= rb): m in [t - min(rb, rb - L), t - (rb - H)]
+ *   r = 3 (same strand,  p2 = m,     p2 <= rb): m in [rb - H, min(rb, rb - L)]
+ * each clipped to its strand half, [INT64_MIN, l_pac - 1] or [l_pac, INT64_MAX] (unbounded ends,
+ * so a region outside [0, 2*l_pac) is classified as mem_infer_dir classifies it). rb, L and H are
+ * far from the int64_t limits, so no end overflows. */
+void mem_matesw_skip_query_init(int64_t l_pac, int64_t rb, const mem_pestat_t pes[4],
+                                mem_matesw_skip_query_t *q)
+{
+    const int64_t t = (l_pac << 1) - 1;
+    const bool rev = rb >= l_pac;
+    const int64_t same_b = rev ? l_pac : INT64_MIN, same_e = rev ? INT64_MAX : l_pac - 1;
+    const int64_t oth_b = rev ? INT64_MIN : l_pac, oth_e = rev ? l_pac - 1 : INT64_MAX;
+    int64_t b[4], e[4];
+    b[0] = std::max(rb + 1, rb + pes[0].low);      e[0] = rb + pes[0].high;
+    b[1] = t - (rb + pes[1].high);                 e[1] = t - std::max(rb + 1, rb + pes[1].low);
+    b[2] = t - std::min(rb, rb - pes[2].low);      e[2] = t - (rb - pes[2].high);
+    b[3] = rb - pes[3].high;                       e[3] = std::min(rb, rb - pes[3].low);
+    q->failed = q->live = 0;
+    for (int r = 0; r < 4; ++r) {
+        const bool same = r == 0 || r == 3;
+        q->lo[r] = std::max(b[r], same ? same_b : oth_b);
+        q->hi[r] = std::min(e[r], same ? same_e : oth_e);
+        q->live |= (unsigned)(q->lo[r] <= q->hi[r]) << r;
+        q->failed |= (pes[r].failed ? 1u : 0u) << r;
+    }
+}
+
+/* One pass over the regions, four range tests each with no data-dependent branch or load: for a
+ * non-empty [lo, hi], lo <= x <= hi exactly when x - lo <= hi - lo in uint64_t (mod 2^64); the
+ * empty intervals are masked off with `live`. The flags only turn on, so stopping once all four
+ * are set (checked every 8 regions) leaves them those of the full scan. */
+unsigned mem_matesw_skip_scan(const mem_matesw_skip_query_t *q, const mem_alnreg_t *m, size_t n)
+{
+    uint64_t lo[4], w[4];
+    for (int r = 0; r < 4; ++r) {
+        lo[r] = (uint64_t)q->lo[r];
+        w[r] = (uint64_t)q->hi[r] - (uint64_t)q->lo[r];
+    }
+    unsigned found = 0;
+    for (size_t i0 = 0; i0 < n && (q->failed | (found & q->live)) != 15u; i0 += 8) {
+        const size_t e = n - i0 < 8 ? n : i0 + 8;
+        for (size_t i = i0; i < e; ++i) {
+            const uint64_t x = (uint64_t)m[i].rb;
+            found |= (unsigned)(x - lo[0] <= w[0])
+                   | (unsigned)(x - lo[1] <= w[1]) << 1
+                   | (unsigned)(x - lo[2] <= w[2]) << 2
+                   | (unsigned)(x - lo[3] <= w[3]) << 3;
+        }
+    }
+    return q->failed | (found & q->live);
+}
+
+/* With the values ascending, one lies in [lo, hi] exactly when the first value >= lo exists and is
+ * <= hi; duplicates and the original order do not matter. */
+unsigned mem_matesw_skip_probe(const mem_matesw_skip_query_t *q, const int64_t *sorted, size_t n)
+{
+    unsigned found = 0;
+    for (int r = 0; r < 4; ++r) {
+        const int64_t *p = std::lower_bound(sorted, sorted + n, q->lo[r]);
+        found |= (unsigned)(p != sorted + n && *p <= q->hi[r]) << r;
+    }
+    return q->failed | (found & q->live);
+}
+
+/* The rescue orientations a needs no SW for: skip[r] = 1 when pes[r] failed or a region of the
+ * mate already lies at a distance inside pes[r]'s window in orientation r (mem_infer_dir).
+ * Returns whether all four are set. The interval form as one call; _pre and _post go through
+ * matesw_skip_bits, which also takes a known skip set. */
+bool mem_matesw_skip(int64_t l_pac, int64_t rb, const mem_alnreg_v *ma, const mem_pestat_t pes[4],
+                     int skip[4])
+{
+    mem_matesw_skip_query_t q;
+    mem_matesw_skip_query_init(l_pac, rb, pes, &q);
+    const unsigned got = mem_matesw_skip_scan(&q, ma->a, ma->n);
+    for (int r = 0; r < 4; ++r) skip[r] = (int)((got >> r) & 1u);
+    return got == 15u;
+}
+
+/* The skip set of the region at rb against the mate list ma: known_skip when the caller has it
+ * (0..15: _pre's sorted index, or the set _pre recorded for this anchor and this unchanged ma),
+ * else a scan of ma. */
+static unsigned matesw_skip_bits(int64_t l_pac, int64_t rb, const mem_alnreg_v *ma,
+                                 const mem_pestat_t pes[4], int known_skip)
+{
+    unsigned bits;
+    if (known_skip >= 0) {
+        bits = (unsigned)known_skip;
+    } else {
+        mem_matesw_skip_query_t q;
+        mem_matesw_skip_query_init(l_pac, rb, pes, &q);
+        bits = mem_matesw_skip_scan(&q, ma->a, ma->n);
+    }
+#ifdef BWA_MEM3_DEBUG_RESCUE_SKIP_XCHECK
+    {   /* cross-check every skip set (scanned, probed or recorded) against the per-region
+         * mem_infer_dir test the interval form replaced */
+        unsigned x = 0;
+        for (int r = 0; r < 4; ++r) x |= (pes[r].failed ? 1u : 0u) << r;
+        for (size_t i = 0; i < ma->n; ++i) {
+            int64_t dist;
+            const int r = mem_infer_dir(l_pac, rb, ma->a[i].rb, &dist);
+            if (dist >= pes[r].low && dist <= pes[r].high) x |= 1u << r;
+        }
+        if (x != bits)
+            fprintf(stderr, "ERROR: rescue skip set %u (known_skip %d) != scan %u at rb %lld, %zu mate regions\n",
+                    bits, known_skip, x, (long long)rb, ma->n);
+        xassert(x == bits, "rescue skip set disagrees with the scan");
+    }
+#endif
+    return bits;
+}
+
+int mem_matesw_batch_pre(const mem_opt_t *opt, const bntseq_t *bns,
+                         const uint8_t *pac, const mem_pestat_t pes[4],
+                         const mem_alnreg_t *a, int l_ms, const uint8_t *ms,
+                         const char *ms_orig,
+                         mem_alnreg_v *ma, mem_cache *mmc, int pcnt, int32_t gcnt,
+                         int32_t &maxRefLen, int32_t &maxQerLen, int32_t tid,
+                         int mate_meth_ot, int known_skip)
+{
+    /* D3 (--meth, A1/PR-6 → issue 173 Task 5): _pre stages the batched-SIMD
+     * mate-rescue query for the kswv getScores8/16 kernel. As of the mat-aware
+     * kernels (Tasks 1-4) the batched kernel CAN express the bisulfite OT/OB
+     * freed-cell matrices, so under --meth we now stage meth pairs here just
+     * like non-meth pairs and tag each with its bisulfite hypothesis
+     * (sp.meth_hyp, set near the enqueue below). mem_sam_pe_batch then
+     * partitions the enqueued pairs by OT/OB and scores each group with the
+     * matching mat-aware kswv object, byte-identical to the per-hypothesis
+     * scalar ksw_align2. The legacy scalar path (gar[gcnt+r] = -1 →
+     * mem_matesw_batch_post re-runs ksw_align2) is retained as the escape hatch
+     * (BWAMEM3_METH_BATCHED_RESCUE=0). The OT/OB matrices mem_opt_fill_meth_mat
+     * produces are always expressible on a freed-cell tier (a single cell freed
+     * to +a for genomic or to 0 for neutral, or a collapsed mirror pair), so
+     * the kswv objects never report needsScalar() here; if a future
+     * matrix or tier ever did, mem_sam_pe_batch fails loud via err_fatal rather
+     * than silently mis-scoring (see the needsScalar() guard there). The dedup
+     * below passes query = 0 (no patch SW), so its mat default (opt->mat) is
+     * unused. */
+
+    uint8_t *seqBufRef = mmc->seqBufLeftRef[tid*CACHE_LINE];
+    uint8_t *seqBufQer = mmc->seqBufLeftQer[tid*CACHE_LINE];
+    SeqPair *seqPairArray = mmc->seqPairArrayLeft128[tid];
+    int32_t *gar = (int32_t*) (mmc->seqPairArrayAux[tid]);
+
+    int64_t *wsize_pair = &(mmc->wsize[tid]);
+    int64_t *wsize_buf_ref = &(mmc->wsize_buf_ref[tid*CACHE_LINE]);
+    int64_t *wsize_buf_qer = &(mmc->wsize_buf_qer[tid*CACHE_LINE]);
+    
+    int64_t l_pac = bns->l_pac;
+    int i, r, skip[4], rid = -1;
+    /* known_skip, when given, is this skip set from the caller's sorted index of ma's rb values.
+     * Recorded either way for mem_pair_resolve_batch_post (see mem_cache::rescue_skip_set). */
+    const unsigned skip_bits = matesw_skip_bits(l_pac, a->rb, ma, pes, known_skip);
+    *matesw_skip_slot(mmc, tid, gcnt >> 2) = (uint8_t)skip_bits;
+    for (r = 0; r < 4; ++r) skip[r] = (int)((skip_bits >> r) & 1u);
+    if (skip_bits == 15u) // consistent pair exist; no need to perform SW
+    {
+        gar[gcnt + 3] = gar[gcnt + 2] = gar[gcnt + 1] = gar[gcnt + 0] = -1;
+        return pcnt;
+    }
+
+    /* The run-constant rescue decisions (rescue_run, derived once per run; read after the check
+     * above, which returns most calls): the pruning parameters, whether pruning runs
+     * (rescue_prune_runs), and with it whether a narrowing offset is recorded for _post, and whether
+     * pruned parents are banded (always without --meth; under --meth where rescue_band_meth_on
+     * holds). Pass-0 band plans are made at the run's scoring (under --meth mem_sam_pe_batch adds
+     * each group's matrix before running them), so the batch takes it here. */
+    const rescue_run_t &run = rescue_run(opt);
+    const bool run_prunes = run.prunes;
+    const bool record_narrow = run.record_narrow;
+    const bool band_parents = run.band_parents;
+    if (band_parents) matesw_band(mmc, tid).set_scoring(run.band_sc);
+    const int run_max_hits = run.max_hits;
+
+    /* D3 (--meth): score the ORIGINAL (unconverted) mate bases, exactly as
+     * mem_matesw_batch_post's scalar path does. Without this the batched kernel
+     * aligns the C→T/G→A-projected query (s->seq) — a strict information loss
+     * (original-C vs genomic-T is already collapsed), which degrades repeat-mate
+     * placement (wrongCHR@30 117 vs the scalar path's 88). 2-bit-encode
+     * meth_orig_seq here; the per-orientation RC in the loop below then handles
+     * it identically to the projected mate. Freed before the return. */
+    uint8_t *ms2 = NULL;
+    if (ms_orig != NULL) {
+        ms2 = (uint8_t*) malloc(l_ms);
+        xassert(ms2 != NULL, "out of memory: ms2");
+        for (int k = 0; k < l_ms; ++k) {
+            unsigned char c = (unsigned char) ms_orig[k];
+            ms2[k] = nst_nt4_decode(c, 4);
+        }
+        ms = ms2;
+    }
+
+    for (r = 0; r < 4; ++r)
+    {
+        int is_rev, is_larger;
+        uint8_t *ref = 0;
+        int64_t rb, re;
+        if (skip[r]) {
+            gar[gcnt + r] = -1;
+            continue;
+        }
+        is_rev = (r>>1 != (r&1)); // whether to reverse complement the mate
+        is_larger = !(r>>1); // whether the mate has larger coordinate
+
+        /* RESC-A7: the mate query bases ($ms) are directly readable, so the
+         * reverse-complement (is_rev orientations) is built straight into the
+         * kernel input buffer (seqBufQer) at enqueue time below — eliminating
+         * the per-orientation `rev` scratch malloc/free and the redundant
+         * second copy that staged rev -> seqBufQer. The forward orientation
+         * likewise copies $ms directly. Byte-identical to the old rev buffer
+         * (see the enqueue copy below for the equivalence argument). */
+
+        if (!is_rev) {
+            rb = is_larger? a->rb + pes[r].low : a->rb - pes[r].high;
+            re = (is_larger? a->rb + pes[r].high: a->rb - pes[r].low) + l_ms; // if on the same strand, end position should be larger to make room for the seq length
+        }
+        else {
+            rb = (is_larger? a->rb + pes[r].low : a->rb - pes[r].high) - l_ms; // similarly on opposite strands
+            re = is_larger? a->rb + pes[r].high: a->rb - pes[r].low;
+        }
+
+        if (rb < 0) rb = 0;
+        if (re > l_pac<<1) re = l_pac<<1;
+        // bns_fetch_seq_v2_rid (bns_fetch_seq_v2 with a contig hint) is
+        // zero-copy: it returns a pointer into ref_string
+        // (the unpacked .0123 reference). The legacy bns_fetch_seq malloc'd a
+        // fresh buffer, which the trailing free(ref) below released; v2 has
+        // no allocation, so we drop that free. The seqPairArrayAux scratch
+        // is unused by v2 but kept for signature parity with the existing v2
+        // caller in bwamem.cpp::mem_chain2aln_across_reads_V2. a->rid is the
+        // only contig the guard below accepts, so it is the lookup hint.
+        if (rb < re) ref = bns_fetch_seq_v2_rid(bns, pac, &rb, (rb+re)>>1, &re, a->rid, &rid,
+                                            mmc->ref_string,
+                                            (uint8_t*) mmc->seqPairArrayAux[tid]);
+
+        if (a->rid == rid && re - rb >= opt->min_seed_len) { // no funny things happening
+            /* D3 (--meth, Task 5): meth mate-rescue is now enqueued for the
+             * batched kswv kernel just like a non-meth pair. The kernels are
+             * mat-aware (Task 2/4): make_kswv(..., mat_ot/mat_ob) installs the
+             * freed-cell override for the bisulfite OT/OB matrices, so
+             * the batched score matches the scalar ksw_align2 score with the
+             * asymmetric matrix. The per-pair hypothesis tag (sp.meth_hyp,
+             * below) drives the OT/OB partition in mem_sam_pe_batch, which runs
+             * getScores8/16 once per hypothesis group with the matching object.
+             * The rescued mate is scored under its OWN read# chemistry
+             * (sp.meth_hyp = (mate_meth_ot ^ is_rev) & 1, set below), matching
+             * mem_matesw_batch_post's scalar index==-1 fallback. The legacy scalar
+             * path remains as a safety fallback for any pair whose object
+             * reports needsScalar() (meth never does on a freed-capable tier) and
+             * is reachable via BWAMEM3_METH_BATCHED_RESCUE=0 (escape hatch) or on
+             * a freed-less SIMD tier (sse41/sse42/avx), where the kswv kernel has
+             * no freed-cell override and every scoring mode must score scalar. */
+            if (opt->meth_mode && (!meth_batched_rescue_enabled()
+                    || !meth_scoring_batched_expressible(opt))) {
+                // Escape hatch (env=0) or freed-less tier: keep the legacy scalar
+                // rescue. Leave gar = -1 so mem_matesw_batch_post re-runs this
+                // orientation through ksw_align2 with the asymmetric matrix.
+                gar[gcnt + r] = -1;
+                continue;
+            }
+            /* --rescue-kmer: band this window to the anchor diagonal before enqueue
+             * (meth collapses the anchor scan to 3 letters on this pair's strand).
+             * mem_matesw_batch_post applies the same offset, so coords stay
+             * consistent; narrow_ob (0 = full window) is recorded at enqueue. */
+            int narrow_ob = 0;
+            if (opt->rescue_kmer) {
+                int collapse = 0;
+                if (opt->meth_mode) { int hyp = (mate_meth_ot ^ is_rev) & 1; collapse = hyp ? 1 : 2; }
+                matesw_anchor_t anc = matesw_kmer_anchor(opt, ref, (int)(re - rb),
+                                                         ms, l_ms, is_rev, collapse);
+                const bool declined = matesw_anchor_declines_rescue(opt, anc);
+#ifdef BWA_MEM3_DEBUG_RESCUE_STATS
+                if (anc.scanned) {
+                    g_rescue_stat_scans.fetch_add(1, std::memory_order_relaxed);
+                    if (anc.narrowed) g_rescue_stat_narrowed.fetch_add(1, std::memory_order_relaxed);
+                    if (declined)     g_rescue_stat_skipped.fetch_add(1, std::memory_order_relaxed);
+                }
+#endif
+                /* --rescue-skip: no anchor worth the SW. Mark the orientation
+                 * declined and do not enqueue. mem_matesw_batch_post reads this
+                 * same gar slot under the identical `a->rid == rid && re - rb >=
+                 * min_seed_len` guard, so the sentinel is always observed. */
+                if (declined) {
+                    gar[gcnt + r] = MATESW_GAR_DECLINED;
+                    continue;
+                }
+                if (anc.narrowed) {
+                    int64_t rb_full = rb;
+                    ref += anc.ob; rb = rb_full + anc.ob; re = rb_full + anc.oe;
+                    narrow_ob = anc.ob;
+                }
+            }
+            //kswr_t aln;
+            //mem_alnreg_t b;
+            int u8_shift = matesw_u8_shift_for(opt, opt->mat);
+            int xtra = KSW_XSUBO | KSW_XSTART | (matesw_use_u8(l_ms, opt->a, u8_shift)? KSW_XBYTE : 0) | (opt->min_seed_len * opt->a);
+
+            /* Exact rescue pruning (rescue_prune.h), decided before anything is staged: a proven
+             * failure is not enqueued at all (MATESW_GAR_PROVEN_FAIL), and a narrowed window moves
+             * ref/rb/re exactly like --rescue-kmer's narrowing, so only the sub-window is copied
+             * and _post applies the same offset. The oriented mate is built once here and reused
+             * for the staging copy below. */
+            const bool pruned = rescue_prune_applies(opt, run_prunes);
+            if (g_rescue_prune_stats.on && !(xtra & KSW_XBYTE)) t_rescue_prune_stats.jobs16++;
+            static thread_local std::vector<uint8_t> oq;   // oriented mate; grows, never shrinks
+            /* The last filtered jobs this thread enqueued, by the filter's key of their inputs and
+             * regid (oldest overwritten); see the reuse below. */
+            struct recent_job_t { uint64_t key; int32_t regid; };
+            static const int RECENT = 8;
+            static thread_local recent_job_t recent[RECENT] = {
+                {0, -1}, {0, -1}, {0, -1}, {0, -1}, {0, -1}, {0, -1}, {0, -1}, {0, -1}};   // empty slots
+            static thread_local int recent_pos = 0;
+            bool view_keyed = false;
+            uint64_t view_key = 0;
+            if (pruned) {
+                if ((int)oq.size() < l_ms) oq.resize(l_ms);
+                matesw_orient(ms, l_ms, is_rev, oq.data());
+                /* Under --meth the pair's hypothesis (as tagged at enqueue: 1 OT, 0 OB) picks the
+                 * parameter set with the relation (rescue_prune_params::set_meth_rel) or the
+                 * conversion (set_meth) the filter applies (run.pp_ot / pp_ob); only the batched meth
+                 * rescue reaches here, since the scalar escape hatch returns earlier. */
+                const rescue_prune_params &pp = !opt->meth_mode ? run.pp
+                                              : ((mate_meth_ot ^ is_rev) & 1) ? run.pp_ot : run.pp_ob;
+                int hb, he;
+                rescue_prune_view view;
+                const uint64_t tf0 = g_rescue_prune_stats.on ? rescue_now_ns() : 0;
+                const int kind = rescue_prune_window(ref, (int)(re - rb), oq.data(), l_ms, pp,
+                                                     run_max_hits, &hb, &he, &view);
+                /* A job repeating one of the last filtered ones byte for byte (the same mate
+                 * against an identical window, which anchors in identical repeat copies produce)
+                 * has that job's kswv result: the kernel is a function of the staged bytes, the
+                 * lengths and h0 alone. The filter's key of the inputs picks the candidates among
+                 * the recent jobs; a candidate's staged pair is then compared with this job's
+                 * inputs, so the reuse is exact by that comparison whatever the key's history (a
+                 * new batch, a job never enqueued, a key collision). _post reads a result by regid
+                 * and adds the hull offset recorded for it, which equals this job's, so the reused
+                 * regid answers this orientation exactly as its own would have. Decided before the
+                 * banding plan, which commit() binds to the next enqueued pair. */
+                int32_t reuse = -1;
+                if (view.keyed && kind != RESCUE_PRUNE_B1 && rescue_repeat_enabled()) {
+                    const int ob = kind == RESCUE_PRUNE_B2 ? hb : 0;
+                    const int l1 = kind == RESCUE_PRUNE_B2 ? he - hb + 1 : (int)(re - rb);
+                    const int8_t hyp = opt->meth_mode ? (int8_t)((mate_meth_ot ^ is_rev) & 1) : (int8_t)-1;
+                    for (int c = 0; c < RECENT && reuse < 0; c++) {
+                        const int32_t j = recent[c].regid;
+                        if (recent[c].key != view.key || j < 0 || j >= pcnt) continue;
+                        const SeqPair &pj = seqPairArray[j];
+                        if (pj.regid == j && pj.h0 == xtra && pj.len1 == l1 && pj.len2 == l_ms
+                            && pj.meth_hyp == hyp && mmc->rescue_narrow_off[tid][j] == ob
+                            && memcmp(seqBufRef + pj.idr, ref + ob, (size_t)l1) == 0
+                            && memcmp(seqBufQer + pj.idq, oq.data(), (size_t)l_ms) == 0)
+                            reuse = j;
+                    }
+                }
+                /* Banding plan (rescue_band.h), bound to this pair's regid at enqueue (commit), at
+                 * the run's scoring. 8-bit jobs only (a 16-bit job's hull runs through kswv's 16-bit
+                 * kernel). Under --meth only where pruned parents are banded (band_parents:
+                 * rescue_band_meth_on, by default the relation's runs, not on top of converted-copy
+                 * pruning); mem_sam_pe_batch runs them with the pair's group matrix. */
+                if (kind == RESCUE_PRUNE_B2 && (xtra & KSW_XBYTE) && reuse < 0 && band_parents)
+                    matesw_band(mmc, tid).plan(view, pp, (int)(re - rb), l_ms, hb, he);
+                if (g_rescue_prune_stats.on) t_rescue_prune_stats.ns_filter += rescue_now_ns() - tf0;
+                if (g_rescue_prune_stats.on) {
+                    t_rescue_prune_stats.jobs++;
+                    t_rescue_prune_stats.kmer_jobs += pp.K > 5 && view.keyed;   // the SIMD filter decided
+                    t_rescue_prune_stats.memo_hits += view.repeat;
+                    t_rescue_prune_stats.reused += reuse >= 0;
+                    t_rescue_prune_stats.rows_in += re - rb;
+                    (kind == RESCUE_PRUNE_B1 ? t_rescue_prune_stats.b1 : kind == RESCUE_PRUNE_B2 ? t_rescue_prune_stats.b2 : t_rescue_prune_stats.full)++;
+                    t_rescue_prune_stats.rows_kept += kind == RESCUE_PRUNE_B1 ? 0 : kind == RESCUE_PRUNE_B2 ? he - hb + 1 : re - rb;
+                    if (!(xtra & KSW_XBYTE) && kind != RESCUE_PRUNE_FULL)
+                        (kind == RESCUE_PRUNE_B1 ? t_rescue_prune_stats.b1_16 : t_rescue_prune_stats.b2_16)++;
+                }
+                if (kind == RESCUE_PRUNE_B1) {
+                    gar[gcnt + r] = MATESW_GAR_PROVEN_FAIL;
+                    continue;
+                }
+                if (reuse >= 0) {
+                    gar[gcnt + r] = reuse;
+                    continue;
+                }
+                view_keyed = view.keyed; view_key = view.key;
+                if (kind == RESCUE_PRUNE_B2) {
+                    ref += hb; rb += hb; re = rb + (he - hb + 1);
+                    narrow_ob += hb;
+                }
+            }
+
+            /* D3 (--meth): enqueue ONE SW, scored under the rescued mate's own
+             * read-number chemistry (mate_meth_ot: R1=1/OT, R2=0/OB) flipped by
+             * the rescue strand (this path RC's the READ, so is_rev toggles the
+             * freed cell). This is the chemistry that frees the mate's conversions
+             * at its true locus, so the single matrix is correct — replacing the
+             * old two-hypothesis (OT+OB) enqueue + keep-max, which cost 2x the
+             * rescue SW to empirically rediscover this same matrix. Non-meth also
+             * enqueues one pair. */
+            int n_hyp = 1;
+            for (int hi = 0; hi < n_hyp; ++hi)
+            {
+                int qerOffset = 0, refOffset = 0;
+                if (pcnt != 0)
+                {
+                    SeqPair prev = seqPairArray[pcnt - 1];
+                    refOffset = prev.idr + prev.len1;
+                    qerOffset = prev.idq + prev.len2;
+                }
+                SeqPair sp;
+                sp.h0 = xtra;
+                // assert(pcnt < BATCH_SIZE * SEEDS_PER_READ);
+                // Array is allocated (*wsize_pair + MAX_LINE_LEN); the +1024 grow
+                // below keeps pcnt <= *wsize_pair, but a rescue enqueue can
+                // momentarily hit pcnt == *wsize_pair before that grow fires, so
+                // bound against the true allocation to avoid a debug false-positive.
+                assert(pcnt < *wsize_pair + MAX_LINE_LEN);
+            
+                sp.idq = qerOffset;
+                sp.idr = refOffset;
+                sp.len1 = re - rb;
+                sp.len2 = l_ms;
+                sp.id = sp.score = sp.seqid = sp.gtle = sp.tle = sp.qle = sp.max_off = sp.gscore = -1; // not needed, remove while code cleaning
+            
+                /* Both lengths are cast to size_t as memcpy counts into the
+                 * staged seqBufRef/seqBufQer below, so a negative value here
+                 * is a heap overrun rather than a wrong answer. re > rb holds
+                 * only through the enclosing `re - rb >= opt->min_seed_len`
+                 * guard, and -k is an unvalidated atoi, so keep the check live
+                 * in every build (cf. the post-grow capacity xasserts below). */
+                xassert(sp.len1 >= 0 && sp.len2 >= 0,
+                        "mate rescue: negative reference-window or mate length");
+                if (refOffset + sp.len1 >= *wsize_buf_ref)
+                {
+                    if (bwa_verbose >= 4) fprintf(stderr, "[0000][%0.4d] Re-allocating (doubling) seqBufRefs in %s\n",
+                            tid, __func__);
+                    int64_t tmp = *wsize_buf_ref;
+                    *wsize_buf_ref = seqbuf_grow_capacity(tmp);
+                    if (*wsize_buf_ref == SEQBUF_CAPACITY_OVERFLOW)
+                        seqbuf_capacity_fatal("seqBufRef", __func__, tmp);
+                    xassert(*wsize_buf_ref >= refOffset + sp.len1,
+                            "mate rescue: reference window exceeds seqBufRef capacity after grow");
+
+                    uint8_t *seqBufRef_ = (uint8_t*)
+                        _mm_realloc(seqBufRef, tmp, *wsize_buf_ref, sizeof(uint8_t)); 
+                    mmc->seqBufLeftRef[tid*CACHE_LINE] = seqBufRef = seqBufRef_;
+
+                    seqBufRef_ = (uint8_t*)
+                        _mm_realloc(mmc->seqBufRightRef[tid*CACHE_LINE], tmp,
+                                    *wsize_buf_ref, sizeof(uint8_t)); 
+                    mmc->seqBufRightRef[tid*CACHE_LINE] = seqBufRef_;               
+                }
+            
+                if (qerOffset + sp.len2 >= *wsize_buf_qer)
+                {
+                    if (bwa_verbose >= 4) fprintf(stderr, "[0000][%0.4d] Re-allocating (doubling) seqBufQers in %s\n",
+                            tid, __func__);
+                    int64_t tmp = *wsize_buf_qer;
+                    *wsize_buf_qer = seqbuf_grow_capacity(tmp);
+                    if (*wsize_buf_qer == SEQBUF_CAPACITY_OVERFLOW)
+                        seqbuf_capacity_fatal("seqBufQer", __func__, tmp);
+                    xassert(*wsize_buf_qer >= qerOffset + sp.len2,
+                            "mate rescue: mate query exceeds seqBufQer capacity after grow");
+
+                    uint8_t *seqBufQer_ = (uint8_t*)
+                        _mm_realloc(seqBufQer, tmp, *wsize_buf_qer, sizeof(uint8_t)); 
+                    mmc->seqBufLeftQer[tid*CACHE_LINE] = seqBufQer = seqBufQer_;
+
+                    seqBufQer_ = (uint8_t*)
+                        _mm_realloc(mmc->seqBufRightQer[tid*CACHE_LINE], tmp,
+                                    *wsize_buf_qer, sizeof(uint8_t)); 
+                    mmc->seqBufRightQer[tid*CACHE_LINE] = seqBufQer_;               
+                }
+            
+                if (pcnt >= *wsize_pair)
+                {
+                    if (bwa_verbose >= 4) fprintf(stderr, "[0000][%0.4d] Re-allocating seqPairs in %s\n", tid, __func__);
+                    *wsize_pair += 1024;
+                    // realloc into a temp + xassert: a failed grow must not leak
+                    // the old block and leave a NULL slot that later writes deref.
+                    SeqPair *tmp_aux = (SeqPair *) realloc(mmc->seqPairArrayAux[tid],
+                                                        (*wsize_pair + MAX_LINE_LEN) * sizeof(SeqPair));
+                    xassert(tmp_aux != NULL, "out of memory: seqPairArrayAux");
+                    mmc->seqPairArrayAux[tid] = tmp_aux;
+                    SeqPair *tmp_left = (SeqPair *) realloc(mmc->seqPairArrayLeft128[tid],
+                                                        (*wsize_pair + MAX_LINE_LEN) * sizeof(SeqPair));
+                    xassert(tmp_left != NULL, "out of memory: seqPairArrayLeft128");
+                    mmc->seqPairArrayLeft128[tid] = tmp_left;
+                    SeqPair *tmp_right = (SeqPair *) realloc(mmc->seqPairArrayRight128[tid],
+                                                        (*wsize_pair + MAX_LINE_LEN) * sizeof(SeqPair));
+                    xassert(tmp_right != NULL, "out of memory: seqPairArrayRight128");
+                    mmc->seqPairArrayRight128[tid] = tmp_right;
+                    seqPairArray = mmc->seqPairArrayLeft128[tid];
+                    gar = (int32_t*) (mmc->seqPairArrayAux[tid]);
+                }
+
+                if (maxRefLen < sp.len1) maxRefLen = sp.len1;
+                if (maxQerLen < sp.len2) maxQerLen = sp.len2;
+            
+                uint8_t *qs = seqBufQer + sp.idq;
+                uint8_t *rs = seqBufRef + sp.idr;
+                /* RESC-A7: the ref-window copy into seqBufRef is IRREDUCIBLE and
+                 * is retained. It cannot be replaced by aliasing mmc->ref_string
+                 * (the "phase-0 reads ref_string directly" idea) because:
+                 *   (1) mem_sam_pe_batch_run reverses seqBufRef+idr IN PLACE
+                 *       (revseq) between the two kswv phases, and ref_string may be
+                 *       a PROT_READ shm mapping — writing it would corrupt the
+                 *       shared reference / SIGSEGV (mirrored by the ref_rw scratch
+                 *       copy in mem_matesw_batch_post's scalar fallback); and
+                 *   (2) SeqPair.idr is int32, so seqBufRef+idr cannot address the
+                 *       doubled reference (~6.4e9 on hg38) even if we tried.
+                 * The per-byte loop is kept as memcpy (same bytes, matches the
+                 * _post ref_rw memcpy), which is byte-identical. */
+                memcpy(rs, ref, (size_t)sp.len1);
+                /* Query: stage the mate bases directly from $ms (no `rev`
+                 * scratch). For is_rev, reverse-complement into qs; this is
+                 * byte-identical to the removed two-step (build rev, then
+                 * qs[l]=rev[l]) because rev[l] == ms[l_ms-1-l]<4 ? 3-ms[l_ms-1-l]
+                 * : 4 and sp.len2 == l_ms. */
+                if (pruned)
+                    memcpy(qs, oq.data(), (size_t)sp.len2);   // already oriented above
+                else if (is_rev)
+                    matesw_orient(ms, sp.len2, is_rev, qs);
+                else
+                    memcpy(qs, ms, (size_t)sp.len2);
+
+                /* Tag the enqueued meth pair with a single hypothesis = the
+                 * rescued mate's read# chemistry XOR rescue strand
+                 * ((mate_meth_ot ^ is_rev) & 1) — the matrix that frees the mate's
+                 * conversions at this locus. The kswv OT/OB partition in
+                 * mem_sam_pe_batch scores this pair with the matching matrix;
+                 * mem_matesw_batch_post's scalar index==-1 fallback derives the
+                 * same value. Non-meth keeps the SeqPair default (-1), which the
+                 * kernels ignore. The tag is always in {0,1} under --meth, which
+                 * the OT/OB partition requires; the assert (and the runtime guard
+                 * in mem_sam_pe_batch) documents that invariant so a future
+                 * violation fails loud instead of silently dropping a pair. */
+                sp.meth_hyp = opt->meth_mode ? (int8_t)((mate_meth_ot ^ is_rev) & 1) : (int8_t)-1;
+                assert(!opt->meth_mode || sp.meth_hyp == 0 || sp.meth_hyp == 1);
+
+                /* gar[gcnt+r] points at this rescue's single enqueued regid. */
+                if (hi == 0) gar[gcnt + r] = pcnt;
+                if (pruned && view_keyed) {
+                    recent[recent_pos] = recent_job_t{view_key, pcnt};
+                    recent_pos = (recent_pos + 1) % RECENT;
+                }
+                sp.regid = pcnt;
+                if (record_narrow) {   /* record narrow offset by regid for _post */
+                    *matesw_narrow_slot(mmc, tid, pcnt) = narrow_ob;
+                }
+                if (rescue_band_enabled()) matesw_band(mmc, tid).commit(pcnt);
+                seqPairArray[pcnt++] = sp;
+            }
+        }
+        // RESC-A7: no `rev` scratch to free (mate query staged directly above).
+        // ref aliases ref_string (see bns_fetch_seq_v2 above); no free.
+    }
+    if (ms2) free(ms2);
+    return pcnt;
+}
+
+int mem_matesw_batch_post(const mem_opt_t *opt, const bntseq_t *bns,
+                          const uint8_t *pac, const mem_pestat_t pes[4],
+                          const mem_alnreg_t *a, int l_ms, const uint8_t *ms,
+                          mem_alnreg_v *ma, kswr_t **myaln, int32_t gcnt,
+                          int32_t *gar, mem_cache *mmc, int32_t tid, const char *ms_orig,
+                          const int8_t *mat, int mate_meth_ot,
+                          mem_rescue_dedup_state_t *dedup_state, int known_skip)
+{
+    extern int mem_sort_dedup_patch_rev(const mem_opt_t *opt, const bntseq_t *bns,
+                                        const uint8_t *pac, uint8_t *query, int n,
+                                        mem_alnreg_t *a);
+    /* The mate-rescue dedup at the bottom passes bns/pac/query = 0 (dedup-only,
+     * no patch SW), so its matrix is unused; opt->mat default is correct there. */
+    /* D3 (--meth, A1/PR-6, B3): meth mate rescue is now scored by the BATCHED
+     * kswv kernel (via the OT/OB hypothesis partition in mem_sam_pe_batch) by
+     * default — _pre enqueues each pair and tags it with sp.meth_hyp ∈ {0,1}.
+     * The scalar ksw_align2 path below (index == -1) is the ESCAPE HATCH: it
+     * is reached only when BWAMEM3_METH_BATCHED_RESCUE=0 forces the legacy
+     * scalar path (gar[gcnt+r] == -1 from _pre), or for any matrix where the
+     * kswv object reports needsScalar() (an asymmetric matrix the kernel cannot
+     * express, or any freed-cell matrix on a tier without the override). All
+     * three --meth-scoring modes are expressible, so on a freed-cell tier the
+     * current OT/OB matrices never trigger this. The path is retained as a
+     * safety net, not the primary route. */
+    const int8_t *sw_mat = mat ? mat : opt->mat;
+    #if MATE_SORT    
+    extern int mem_dedup_patch(const mem_opt_t *opt, const bntseq_t *bns,
+                               const uint8_t *pac, uint8_t *query, int n, mem_alnreg_t *a);
+    extern void sort_alnreg_re(int n, mem_alnreg_t* a);
+    extern void sort_alnreg_score(int n, mem_alnreg_t* a);
+    #endif
+    
+    int64_t l_pac = bns->l_pac;
+    int i, r, skip[4], n = 0, rid = -1;
+
+    /* D3 (--meth): point the mate query at the ORIGINAL bases (ASCII
+     * meth_orig_seq, same orientation as `ms`/seq); the per-orientation RC below
+     * reverse-complements them exactly as it would the projected mate. Both the
+     * batched kswv path (mem_matesw_batch_pre now stages meth_orig_seq too) and
+     * the scalar ksw_align2 fallback (index == -1) score these ORIGINAL bases, so
+     * the two paths are byte-identical. Aligning the C→T/G→A-projected s->seq
+     * instead would be a strict information loss and degrade repeat-mate
+     * placement. Allocated AFTER the skip-all early return below so the
+     * consistent-pair fast path (the common case) does not leak it. */
+    uint8_t *ms2 = NULL;
+
+    /* known_skip, when given, is the skip set mem_matesw_batch_pre recorded for this anchor, valid
+     * while ma is still the list _pre scanned (see mem_pair_resolve_batch_post). */
+    const unsigned skip_bits = matesw_skip_bits(l_pac, a->rb, ma, pes, known_skip);
+    for (r = 0; r < 4; ++r) skip[r] = (int)((skip_bits >> r) & 1u);
+    if (skip_bits == 15u) {
+        return 0; // consistent pair exist; no need to perform SW
+    }
+
+    if (ms_orig != NULL) {
+        ms2 = (uint8_t*) malloc(l_ms);
+        xassert(ms2 != NULL, "out of memory: ms2");
+        for (int k = 0; k < l_ms; ++k) {
+            unsigned char c = (unsigned char) ms_orig[k];
+            ms2[k] = nst_nt4_decode(c, 4);
+        }
+        ms = ms2;
+    }
+
+    /* Whether _pre recorded a narrowing offset per regid (rescue_run's record_narrow). */
+    const bool narrowed = rescue_run(opt).record_narrow;
+    for (r = 0; r < 4; ++r) {
+        int is_rev, is_larger;
+        uint8_t *seq = 0, *rev = 0, *ref = 0;
+        int64_t rb, re;
+        if (skip[r]) {
+                continue;
+        }
+        is_rev = (r>>1 != (r&1)); // whether to reverse complement the mate
+        is_larger = !(r>>1); // whether the mate has larger coordinate
+        // The mate query `seq` (and its reverse-complement buffer `rev`) is read
+        // only by the scalar ksw_align2 fallback (index == -1); the batched kswv
+        // path reads its result out of *myaln and never touches `seq`. Defer the
+        // malloc + fill into that branch so the common batched path skips it.
+        if (!is_rev) {
+            rb = is_larger? a->rb + pes[r].low : a->rb - pes[r].high;
+            re = (is_larger? a->rb + pes[r].high: a->rb - pes[r].low) + l_ms; // if on the same strand, end position should be larger to make room for the seq length
+        } else {
+            rb = (is_larger? a->rb + pes[r].low : a->rb - pes[r].high) - l_ms; // similarly on opposite strands
+            re = is_larger? a->rb + pes[r].high: a->rb - pes[r].low;
+        }
+        if (rb < 0) rb = 0;
+        if (re > l_pac<<1) re = l_pac<<1;
+        // Only the clamped window bounds and rid are needed here: the bases are
+        // read solely by the scalar ksw_align2 fallback (index == -1), which
+        // fetches them itself below. The batched path reads its result from
+        // *myaln, so unpacking the window for every job (as _pre already did)
+        // was pure memory traffic. bns_fetch_bounds_rid is bns_fetch_seq_v2_rid's
+        // own clamp, so rb/re/rid are unchanged. a->rid is the lookup hint, as in _pre.
+        if (rb < re) bns_fetch_bounds_rid(bns, &rb, (rb+re)>>1, &re, a->rid, &rid);
+
+        if (a->rid == rid && re - rb >= opt->min_seed_len) { // no funny things happening
+            kswr_t aln;
+            mem_alnreg_t b;
+            // Default -1 (non-meth anchor stays -1); under --meth this is always
+            // overwritten below with the matrix hypothesis the mate is scored
+            // under in the rescue window ((mate_meth_ot ^ is_rev) & 1). It is
+            // relative to the window's strand half, not the genome-strand
+            // hypothesis b.meth_hypothesis records (see where b is filled in below).
+            int meth_won_hyp = -1;
+            int u8_shift = matesw_u8_shift_for(opt, opt->mat);
+            int tmp, xtra = KSW_XSUBO | KSW_XSTART | (matesw_use_u8(l_ms, opt->a, u8_shift)? KSW_XBYTE : 0) | (opt->min_seed_len * opt->a);
+
+            //aln = **myaln;
+            //(*myaln)++;
+            int index = gar[gcnt + r];
+            /* --rescue-skip: _pre found no anchor worth an SW for this orientation
+             * and did not enqueue it. Nothing to read back -- `rev` and `ref_rw`
+             * are not allocated yet, so this leaves nothing to unwind.
+             *
+             * `++n` still fires. n counts SW ATTEMPTS, not successes, and its only
+             * live effect is gating mem_sort_dedup_patch at the bottom of this
+             * loop (the caller discards the return value). Skipping an SW should
+             * not silently change how often the dedup runs -- that coupling is
+             * incidental, and letting it into the ROC signal would confound the
+             * skip gate's measured accuracy cost with a dedup difference. */
+            if (index == MATESW_GAR_DECLINED) { ++n; continue; }
+            /* --rescue-kmer or pruning: apply the same narrowing offset _pre stored
+             * for this regid, so aln.tb/te map against the narrowed window start
+             * (batched pairs only; index==-1 scalar-fallback pairs were never narrowed). */
+            if (narrowed && index >= 0)
+                rb += mmc->rescue_narrow_off[tid][index];
+            if (index == MATESW_GAR_PROVEN_FAIL) {
+                /* Proven score < min_seed_len: the gate below fails exactly as for a real SW. */
+                memset(&aln, 0, sizeof aln);
+                aln.qb = aln.qe = aln.tb = aln.te = aln.score2 = aln.te2 = -1;
+            }
+            else if (index == -1) {
+                // fprintf(stderr, "Re-routing: Encountered -ve index for "
+                // "gcnt: %d, look into pre.\n", gcnt + r);
+                // Fetch the window's bases only on this scalar path. [rb, re) is
+                // already clamped to one contig on one strand (rb is not narrowed
+                // for index == -1), so this is the same window bns_fetch_seq_v2_rid
+                // returned before.
+                {
+                    int64_t ref_len_got = 0;
+                    ref = bns_get_seq_v2(l_pac, pac, rb, re, &ref_len_got, mmc->ref_string, NULL);
+                    xassert(ref != 0 && ref_len_got == re - rb, "rescue post: scalar-fallback window fetch failed");
+                }
+                // Build the mate query here (only the scalar path reads it):
+                // reverse-complement `ms` into `rev` for the RC orientations,
+                // else point straight at `ms`. Freed by the `if (rev) free(rev)`
+                // at the bottom of the r-loop (rev stays 0 on the batched path).
+                if (is_rev) {
+                    rev = (uint8_t*) malloc(l_ms); // reverse complement of $ms
+                    xassert(rev != NULL, "out of memory: rev");
+                    matesw_orient(ms, l_ms, is_rev, rev);
+                    seq = rev;
+                } else seq = (uint8_t*)ms;
+                // ksw_align2 reverses its target argument in place via
+                // revseq (see ksw.cpp:375,381). When mmc->ref_string is
+                // shm-backed (PROT_READ mmap of /dev/shm/bwaidx-*), that
+                // write SIGSEGVs. Copy the slice into a writable scratch
+                // buffer before handing it to ksw_align2.
+                int64_t ref_len = re - rb;
+                uint8_t *ref_rw = (uint8_t*) malloc((size_t)ref_len);
+                xassert(ref_rw != NULL, "out of memory: ref_rw");
+                memcpy(ref_rw, ref, (size_t)ref_len);
+                if (opt->meth_mode && mate_meth_ot >= 0) {
+                    /* D3: score the rescued mate under ITS OWN read-number chemistry
+                     * (mate_meth_ot) flipped by the rescue strand (this path RC's
+                     * the READ). One SW pass with the correct matrix — the matrix
+                     * that frees the mate's conversions at its true locus, so the
+                     * true-locus cripple that a wrong guess caused cannot happen.
+                     * (Replaces the old both-matrices keep-max, which cost 2x SW to
+                     * rediscover this same matrix.) */
+                    meth_won_hyp = (mate_meth_ot ^ is_rev) & 1;
+                    const int8_t *mm = mem_opt_meth_mat(opt, meth_won_hyp);
+                    aln = ksw_align2(l_ms, seq, ref_len, ref_rw, 5, mm,
+                                     opt->o_del, opt->e_del, opt->o_ins, opt->e_ins, xtra, 0);
+                } else {
+                    aln = ksw_align2(l_ms, seq, ref_len, ref_rw, 5,
+                                     sw_mat, opt->o_del, opt->e_del,
+                                     opt->o_ins, opt->e_ins, xtra, 0);
+                }
+                free(ref_rw);
+            }
+            else if (opt->meth_mode && mate_meth_ot >= 0) {
+                /* Single-hypothesis batched rescue: mem_matesw_batch_pre enqueued
+                 * ONE pair at `index`, scored by the kswv OT/OB partition under the
+                 * mate's read# chemistry (XOR rescue strand). Read it and note the
+                 * matrix hypothesis it was scored under — identical to the scalar
+                 * single-matrix path (index==-1 branch above). */
+                aln = *(*myaln + index);
+                meth_won_hyp = (mate_meth_ot ^ is_rev) & 1;
+            }
+            else
+                aln = *(*myaln + index);
+
+            memset(&b, 0, sizeof(mem_alnreg_t));
+            if (aln.score >= opt->min_seed_len && aln.qb >= 0 && aln.qe < l_ms) { // something goes wrong if aln.qb < 0, or if aln.qe runs past the read
+                b.rid = a->rid;
+                b.is_alt = a->is_alt;
+                b.qb = is_rev? l_ms - (aln.qe + 1) : aln.qb;
+                b.qe = is_rev? l_ms - aln.qb : aln.qe + 1;
+                b.rb = is_rev? (l_pac<<1) - (rb + aln.te + 1) : rb + aln.tb;
+                b.re = is_rev? (l_pac<<1) - (rb + aln.tb) : rb + aln.te + 1;
+                /* D3 (--meth): meth_won_hyp, the matrix the SW scored under, is
+                 * relative to the strand half the window was clamped to, and is_rev
+                 * only says whether the mate is on the opposite strand from that
+                 * half. meth_hypothesis is the GENOME-strand hypothesis (OT=1,
+                 * OB=0), which the extension and mem_reg2aln flip themselves for a
+                 * region in the reverse half, so take it from the region's own
+                 * strand like they do: the mate's read-number chemistry XOR whether
+                 * b lies in the reverse half. Do not use the anchor's half: near the
+                 * end of the last contig the clamp can put the window on the other
+                 * half. Getting this wrong gives the mate the other strand's XG/XM
+                 * and regenerates its CIGAR/NM under the wrong conversion.
+                 * meth_strand_hyp (meth_hypothesis XOR is_rev) is the mate's
+                 * read-number chemistry. -1 (non-meth) stays -1 in both.
+                 * Coordinates are already ORIGINAL (l_pac is the original l_pac via
+                 * the original bns), so the 6a coordinate fix holds. */
+                b.meth_hypothesis = meth_won_hyp < 0 ? -1 : (int8_t)((mate_meth_ot ^ (b.rb >= l_pac)) & 1);
+                b.meth_strand_hyp = meth_won_hyp < 0 ? -1 : (int8_t)(mate_meth_ot & 1);
+                b.score = aln.score;
+                b.csub = aln.score2;
+                b.secondary = -1;
+                b.seedcov = (b.re - b.rb < b.qe - b.qb? b.re - b.rb : b.qe - b.qb) >> 1;
+                b.chain_n_hits = 1; // mate-rescue has no SMEM evidence; treat as unique anchor
+
+                kv_push(mem_alnreg_t, *ma, b); // make room for a new element
+
+                #if !MATE_SORT
+
+                // move b s.t. ma is sorted
+                tmp = mem_rescue_insert_pos(ma->a, (int)ma->n - 1, b.score);
+                for (i = ma->n - 1; i > tmp; --i) ma->a[i] = ma->a[i-1];
+                ma->a[i] = b;
+                /* Record the one new record for the dedup below; a second push
+                 * before a dedup (not a path this loop takes) forfeits the state. */
+                if (dedup_state) {
+                    if (dedup_state->fixpoint && dedup_state->pushed < 0) dedup_state->pushed = i;
+                    else dedup_state->fixpoint = 0, dedup_state->pushed = -1, dedup_state->tie_free = 0;
+                }
+
+                #else
+                int resort = 0;
+                // move b s.t. ma is sorted
+                for (i = 0; i < ma->n - 1; ++i) { // find the insertion point
+                    if (ma->a[i].re == b.re) {
+                        resort = 1;
+                        break;
+                    }
+                    if (ma->a[i].re > b.re) {
+                        break;
+                    }
+                }
+                if (resort) {
+                    // Don't know where to put this alignment. So let the scores decide
+                    sort_alnreg_score(ma->n - 1, ma->a);
+                    for (i = 0; i < ma->n - 1; ++i) { // find the insertion point
+                        if (ma->a[i].score < b.score) {
+                            break;
+                        }
+                    }
+                    tmp = i;
+                    for (i = ma->n - 1; i > tmp; --i) ma->a[i] = ma->a[i-1];
+                    ma->a[i] = b;
+                    // Now we can sort based on end position
+                    sort_alnreg_re(ma->n, ma->a);
+                }
+                else {
+                    tmp = i;
+                    for (i = ma->n - 1; i > tmp; --i) ma->a[i] = ma->a[i-1];
+                    ma->a[i] = b;
+                }
+                #endif
+                // CHN-16: dead tprof[PE26] counter removed (every worker bumped column 0)
+            }
+            ++n;
+        }
+        #if !MATE_SORT
+        /* `n` counts SW attempts across orientations AND is never reset, so this
+         * dedup also runs for every orientation that added nothing -- a failed or
+         * proven-failed (MATESW_GAR_PROVEN_FAIL) SW, a declined one, or a later
+         * orientation after any earlier attempt -- and, via the caller's state, on
+         * the next anchor's orientations too. With the state (both exact, see
+         * src/bwamem.cpp): nothing pushed since a dedup that reported a fixed
+         * point -> repeating it is a byte-for-byte no-op, skip it
+         * (mem_dedup_only_fixpoint); one record pushed -> mem_dedup_only_insert1,
+         * O(n) when it can prove the result, and after a fast insert it skips a
+         * check the state's tie_free proves cannot fail. Without state, dedup as before. */
+        if (n) {
+            const bool st = g_rescue_prune_stats.on;
+            /* BWA3_RESCUE_DEDUP_SKIP=0 ignores the state: every dedup runs in full. */
+            mem_rescue_dedup_state_t *ds = rescue_dedup_skip_enabled() ? dedup_state : NULL;
+            if (ds && ds->fixpoint && ds->pushed < 0) {
+                if (st) { ++t_rescue_prune_stats.dedup_skip; t_rescue_prune_stats.dedup_skip_regs += ma->n; }
+            } else {
+                const uint64_t t0 = st ? rescue_now_ns() : 0;
+                if (st) { ++t_rescue_prune_stats.dedup_run; t_rescue_prune_stats.dedup_run_regs += ma->n; }
+                if (ds == NULL)
+                    ma->n = mem_sort_dedup_patch(opt, 0, 0, 0, ma->n, ma->a);
+                else if (ds->fixpoint) {
+                    int fast = 0;
+                    if (st && ds->tie_free) ++t_rescue_prune_stats.dedup_insert1_tf;
+                    ma->n = mem_dedup_only_insert1(opt, ma->n, ma->a, ds->pushed, &ds->tie_free,
+                                                   &ds->fixpoint, &fast);
+                    if (st) { ++t_rescue_prune_stats.dedup_insert1; t_rescue_prune_stats.dedup_insert1_fast += fast; }
+                } else {
+                    ma->n = mem_dedup_only_fixpoint(opt, ma->n, ma->a, &ds->fixpoint);
+                    ds->tie_free = 0;
+                }
+                if (ds) ds->pushed = -1;
+                if (st) t_rescue_prune_stats.ns_dedup += rescue_now_ns() - t0;
+            }
+        }
+        #else
+        if (n) ma->n = mem_dedup_patch(opt, 0, 0, 0, ma->n, ma->a);
+        #endif
+
+        if (rev) free(rev);
+        // ref (fallback path only) aliases ref_string or the pac-fetch scratch; no free.
+    }
+    if (ms2) free(ms2); // D3 (--meth): original-mate 2-bit scratch
+    return n;
+}
+

@@ -1,0 +1,18 @@
+Usage: bwa-mem3 index [-p prefix] [-t N] [--max-memory SIZE] [--tmp-dir PATH] [--meth] <in.fasta>
+
+  -p STR             output prefix (default: <in.fasta>)
+  -t INT             worker threads [auto: detected cores, cgroup-aware]
+  --max-memory SIZE  peak memory budget; SIZE accepts a G/M/K suffix
+                     (case-insensitive) or bare bytes
+                     [auto: RAM less a reserve of min(max(2G, 5%), 50%),
+                     cgroup-aware]
+  --tmp-dir PATH     scratch directory [$TMPDIR]
+  --meth             build a BS-aware dual index. Writes the original-alphabet
+                     index at <in.fasta>.* plus a converted seed FM-index at
+                     <in.fasta>.meth.* (used by `bwa-mem3 mem --meth`).
+  --emit-unpacked-ref also write the unpacked `<prefix>.0123` reference. Off by
+                     default: `mem` pac-fetches bases from `.pac`, so `.0123`
+                     is never read. Enable only for an external consumer that
+                     still requires it (e.g. bwa-mem2); ~8x the size of `.pac`.
+  -u INT             SA sample rate 1/(1<<INT) [3]
+  -h, --help         print this help message and exit

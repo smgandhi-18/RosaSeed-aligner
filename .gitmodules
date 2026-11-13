@@ -1,0 +1,15 @@
+[submodule "rosaseed-bwa-mem3/ext/sse2neon"]
+	path = rosaseed-bwa-mem3/ext/sse2neon
+	url = https://github.com/DLTcollab/sse2neon.git
+[submodule "rosaseed-bwa-mem3/ext/htslib"]
+	path = rosaseed-bwa-mem3/ext/htslib
+	url = https://github.com/samtools/htslib.git
+[submodule "rosaseed-bwa-mem3/ext/mimalloc"]
+	path = rosaseed-bwa-mem3/ext/mimalloc
+	url = https://github.com/microsoft/mimalloc.git
+[submodule "rosaseed-bwa-mem3/ext/libsais"]
+	path = rosaseed-bwa-mem3/ext/libsais
+	url = https://github.com/IlyaGrebnov/libsais.git
+[submodule "rosaseed-bwa-mem3/ext/zlib-ng"]
+	path = rosaseed-bwa-mem3/ext/zlib-ng
+	url = https://github.com/zlib-ng/zlib-ng.git

@@ -1,0 +1,221 @@
+Usage: bwa-mem3 mem [options] <idxbase> <in1.fq> [in2.fq]
+Options:
+  Algorithm options:
+    -o STR        Output SAM file name
+    --bam[=N]     Emit BAM instead of SAM text. N=0 (default) = uncompressed;
+                  1..9 = BGZF deflate levels. Writes to stdout; redirect with `>`.
+    --bam-threads INT  BGZF compression threads for --bam output [auto: -t/8]
+                  (0 = serial on the writer thread; auto scales with -t to hide deflate)
+    -t INT        number of threads, up to 256; values above 256 are
+                  clamped to 256 [1]
+    -k INT        minimum seed length [19]
+    -w INT        band width for banded alignment [100]
+    -d INT        off-diagonal X-dropoff [100]
+    -r FLOAT      look for internal seeds inside a seed longer than {-k} * FLOAT [1.5]
+    -y INT        seed occurrence for the 3rd round seeding [20]
+    -c INT        skip seeds with more than INT occurrences [500]
+    --smem-dedup  dedup identical SMEMs before chaining: fewer SA lookups, ~10% fewer; opt-in, NOT byte-identical (changes XS/secondary on a small fraction of reads) [off]
+    --dedup STR   extension-DP job dedup: 'off', 'on' (dedup identical jobs within each batch), or 'auto' (measure net benefit at runtime, latch, and periodically re-probe); alignment records byte-identical in every mode (@PG excluded, it embeds argv) [auto]
+    --dedup-reads STR  whole-read-pair memoization: 'off', 'on', or 'auto' (measure the duplicate rate and net benefit at runtime, latch, and periodically re-probe); aligns once per distinct pair within a chunk and replays the per-read SAM stage, so alignment records are byte-identical in every mode. Benefits amplicon/UMI panels with PCR duplicates; ~no effect on WGS/exome [auto]
+    --ks-dedup STR  cross-read SA-interval dedup: 'off', 'on' (resolve each distinct (k,s) suffix-array interval once per SA-resolve chunk and copy the coordinates to the reads that repeat it), or 'auto' (measure net benefit at runtime, latch, and periodically re-probe); alignment records byte-identical in every mode [auto]
+    --huge-pages  back the index with 1 GB huge pages via mimalloc when the host has enough free 1 GB pages reserved; cuts dTLB misses in seeding; Linux only, alignment records byte-identical (only @PG CL differs, recording the flag), safe no-op otherwise [off]
+    --keep-contained-ext  opt out of the default contained-seed extension skip and run the reference extension path instead. By default a seed contained (same diagonal) in a longer in-chain seed has its banded-SW extension skipped once the post-extension containment purge confirms it; the skip is byte-identical to the reference path on all read lengths, including under --meth and --compat, so this flag only removes the speedup. Escape hatch / bit-exact A-B handle against older binaries. The skip stays off on its own under a negative -A, the one scoring outside its proof [off]
+    --skip-contained-ext  DEPRECATED, accepted no-op: contained-seed skipping is now the default; pass --keep-contained-ext to opt out
+    --max-extend-chains INT  cap chains extended per read to the top-INT by weight; ~23% less alignment CPU, high-confidence placement unaffected; ignored for reads with >4096 chains; opt-in, NOT byte-identical (0 = off) [0]
+    --adaptive-band  adaptive banded-SW: start tight and expand each pair to its chain-geometry band on long-extension reads; ~1.3x on medium reads (SBX ~240bp), no-op on short reads; kilobase-scale HiFi/ONT are not practical at default settings; opt-in, NOT byte-identical [off]
+    --no-adaptive-band  disable adaptive banded-SW (exact, byte-identical full-width extension; also disables the certified band); overrides --adaptive-band and the --adaptive-band that --fast enables
+    --no-band-cert  disable the certified adaptive extension band (on by default): run the full-width extension ladder for every pair instead of the narrow-probe-plus-certificate. The certified band is byte-identical to full-width, so on a plain run this only removes the speedup; it has no effect under --fast, --adaptive-band, or --no-adaptive-band (which already disable the certified band). Escape hatch / A-B handle [on]
+    --extend-mate-concordant[=INT]  when --max-extend-chains caps a PE read, also keep any chain concordant (same contig, FR, within INT bp) with a mate chain; recovers the true pair's low-weight chain the cap would drop (mainly --meth). Bare = auto (window = estimated proper-pair insert high bound); =INT = fixed bp; =0 = off. Opt-in, NOT byte-identical [off]
+    --extend-tie-frac FLOAT  extend a chain (ranked at/after --extend-tie-floor) only if its (integer) weight >= floor(FLOAT * the best chain's weight) -- trims non-competitive tail chains from banded-SW while still extending genuine near-ties. The threshold is truncated to an integer, so e.g. best=19 with FLOAT=0.95 gates at 18, not 18.05. Complements --max-extend-chains (the count cap) and also gates on its own when that cap is off; must be in [0,1]; opt-in, NOT byte-identical (0 = off) [0]
+    --extend-csub  when --extend-tie-frac/--max-extend-chains drops chains, seed the primary's competitor score with a calibrated estimate of the best dropped chain so MAPQ is not inflated by the pruning; opt-in, NOT byte-identical [off]
+    --extend-tie-floor INT  extend at least the top-INT chains regardless of --extend-tie-frac, but only within --max-extend-chains (the count cap runs first, so a floor above --max-extend-chains still keeps at most --max-extend-chains); 0 = no floor (the fraction gate governs from rank 0, best chain always kept); only meaningful with --extend-tie-frac > 0 [0]
+    -D FLOAT      drop chains shorter than FLOAT fraction of the longest overlapping chain [0.50]
+    -W INT        discard a chain if seeded bases shorter than INT [0]
+    -m INT        perform at most INT rounds of mate rescues for each read [50]
+    --rescue-kmer[=K]  band the mate-rescue Smith-Waterman to a K-mer exact-match anchor
+                  diagonal, falling back to the full insert window when no anchor. K is
+                  1..16 (bare = 6, =0 = off); the value must be attached with '='.
+                  Opt-in speedup, NOT byte-identical; enabled by --fast [off]
+    --rescue-band INT  half-width (bp) of the band around the anchor diagonal, 1..1000000 [50]
+    --rescue-skip[=true|false]  skip the mate-rescue Smith-Waterman outright when
+                  no K-mer anchor clears the vote floor, instead of falling back to
+                  the full window. Bare = true; =false is the explicit opt-out; the
+                  value must be attached with '=' (--rescue-skip false leaves 'false'
+                  as a positional). When enabled, requires --rescue-kmer. Drops
+                  rescues rather than shortening them, so it can lose alignments;
+                  NOT part of --fast [off]
+    -S            skip mate rescue
+    -P            skip pairing; mate rescue performed unless -S also in use
+    --hic         map Hi-C reads; equivalent to -5SP (note: -P alone still runs
+                  mate rescue -- use --hic or -5SP to skip it too) [off]
+    --fast        speed preset: -m 10 -y 0 --min-ext-len 30 --smem-dedup --rescue-kmer=6
+                  --max-extend-chains 20 --adaptive-band
+                  --extend-mate-concordant --extend-tie-frac 0.95 --extend-tie-floor 1
+                  --extend-csub (under --meth: --max-extend-chains 10, -s 2). Opt-in; explicit
+                  flags override where applicable; --smem-dedup and
+                  --adaptive-band are enabled
+                  (pass --no-adaptive-band to keep exact extension under --fast).
+                  Also switches the alignment-region dedup sort to a strict
+                  total order (faster, but resolves equal-end-position ties
+                  differently from bwa-mem2, which the default reproduces).
+                  NOT byte-identical to the default (divergence confined to the
+                  low-confidence tail). Also implies --chunk-cap 256000000.
+    --compat STR  obtain backwards compatibility: shape output to be byte-identical
+                  to a reference aligner. Targets: bwa-mem2 (alias mem2), bwa-mem, off
+                  (bwa-mem = bwa 0.7.18+, pinned at 0.7.19; bwa-mem2 = v2.2.1.)
+                  Each target reproduces its upstream's exact records -- including the
+                  two records where bwa and bwa-mem2 themselves align differently -- by
+                  matching that upstream's SAM conventions: both drop the HN:i tag and
+                  ignore the <prefix>.hdr / <baseprefix>.dict sidecar, so @SQ is emitted
+                  as bare SN/LN (+AH:* on ALT contigs); bwa-mem2 additionally suppresses
+                  MQ:i and the default @HD (v2.2.1 forked at bwa 0.7.17, before either
+                  landed), while bwa-mem keeps both. Mostly shapes output, but
+                  --compat=bwa-mem2 also resurrects an all-chains-filtered alignment that
+                  the default and --compat=bwa-mem leave unmapped. @PG still differs
+                  (run-specific); exclude it when comparing.
+                  To stay byte-identical, --compat refuses bwa-mem3-only levers that
+                  change alignments/MAPQ (--smem-dedup, --adaptive-band, --max-extend-chains,
+                  --min-ext-len, --rescue-kmer, --seed-order); --fast and --meth are
+                  always refused. Override the forceable ones with --compat-allow-divergent.
+                  Keeps every byte-identical optimization, the default contained-seed
+                  extension skip included (--keep-contained-ext still opts out of it).
+                  [off]
+    --compat-allow-divergent  downgrade that refusal to a warning: keep the target's
+                  output conventions while still running a bwa-mem3-only lever. Output is
+                  then NOT byte-identical to the target. Does not relax --fast/--meth
+                  (category errors, not divergences). No effect without --compat. [off]
+Scoring options:
+   -A INT        score for a sequence match, which scales options -TdBOELU unless overridden [1]
+   -B INT        penalty for a mismatch [4]
+   -O INT[,INT]  gap open penalties for deletions and insertions [6,6]
+   -E INT[,INT]  gap extension penalty (must be positive); a gap of size k cost '{-O} + {-E}*k' [1,1]
+   -L INT[,INT]  penalty for 5'- and 3'-end clipping [5,5]
+   -U INT        penalty for an unpaired read pair [17]
+Input/output options:
+   -p            smart pairing (ignoring in2.fq)
+   -R STR        read group header line such as '@RG\tID:foo\tSM:bar' [null]
+   -H STR/FILE   insert STR to header if it starts with @; or insert lines in FILE [null]
+   -j            treat ALT contigs as part of the primary assembly (i.e. ignore <idxbase>.alt file)
+   -5            for split alignment, take the alignment with the smallest coordinate as primary
+   -q            don't modify mapQ of supplementary alignments
+   -K INT        process INT input bases in each batch regardless of nThreads (for reproducibility) []
+   --chunk-cap INT
+                 upper bound (bases) on the default nThreads-scaled batch size;
+                 0 = off. Off by default so batching matches bwa/bwa-mem2 exactly
+                 at any -t. Capping re-partitions the input and is NOT
+                 byte-identical. Prefer -K if you want a fixed batch size AND
+                 reproducibility [0]
+   --cohort-slices INT
+                 read the FIRST batch as a ramp of up to INT growing slices, so
+                 alignment starts before the whole batch has been read. 0 = off
+                 (single read). The slice SIZES come from --cohort-ramp-first and
+                 --cohort-ramp-ratio. Later batches are always read whole, since
+                 their read already overlaps the previous batch's compute. Does NOT
+                 move the batch boundary, so output is unchanged. Max 20. Overridden
+                 by BWA_MEM3_COHORT_SLICES [6]
+   --cohort-ramp-first INT
+                 bases in the FIRST ramp slice. An absolute size, not a fraction of
+                 the batch: this slice's read overlaps nothing and each extra slice
+                 costs one more pipeline pass, and neither cost scales with the
+                 batch. Capped at half the batch so a small batch still gets two
+                 slices. 0 selects the fractional shape (batch / ratio^slices).
+                 Output-neutral. Overridden by BWA_MEM3_COHORT_RAMP_FIRST [16000000]
+   --cohort-ramp-ratio FLOAT
+                 growth factor between consecutive ramp slices. Growing faster than
+                 the reader can deliver the next slice while the current one is
+                 being aligned stalls the pipeline, and that ceiling FALLS as -t
+                 rises because only compute scales with threads. Output-neutral.
+                 Overridden by BWA_MEM3_COHORT_RAMP_RATIO [1.6]
+   -v INT        verbose level: 1=error, 2=warning, 3=message, 4+=debugging [3]
+   -T INT        minimum score to output [30]
+   -h INT[,INT]  if there are <INT hits with score >80.00% of the max score, output all in XA [5,200]
+   -z FLOAT      the fraction of the max score to use with -h [0.80]
+   -u            output XB instead of XA; XB is XA with the alignment score and mapping quality added
+   -a            output all alignments for SE or unpaired PE
+   -C            append FASTA/FASTQ comment to SAM output
+   -V            output the reference FASTA header in the XR tag
+   -Y            use soft clipping for supplementary alignments
+   -M            mark shorter split hits as secondary
+   -I FLOAT[,FLOAT[,INT[,INT]]]
+                 specify the mean, standard deviation (10% of the mean if absent; must be
+                 positive), max (4 sigma from the mean if absent) and min of the insert size distribution.
+                 Sets the FR distribution only and skips inference, so FF/RF/RR get none:
+                 no proper-pair flag or mate rescue there. As in bwa/bwa-mem2. [inferred]
+Methylation (--meth) options:
+   --meth[=CHEM] enable inline bwameth-style C→T/G→A read conversion + meth-aware
+                 record emission (XM:Z/XG:Z/XR:Z). Output is SAM text by default,
+                 as without --meth; add --bam for BAM. Requires the reference to
+                 have been built with `bwa-mem3 index --meth` (emits the original
+                 index plus a ref.fa.meth.* converted seed index).
+                 CHEM selects the chemistry and thus the XM:Z call polarity:
+                   emseq  bisulfite/EM-seq, UNmethylated C converts [default]
+                          (aliases: em-seq, bisulfite)
+                   taps   TET-assisted pyridine borane, METHYLATED C converts;
+                          also defaults --meth-scoring to neutral
+                 NOTE: use --meth=taps (with '='), not --meth taps. Running TAPS
+                 data without =taps inverts every methylation call.
+   --meth-scoring collapsed|genomic|neutral
+                 scoring mode. Default depends on chemistry: collapsed for
+                 --meth/--meth=emseq, neutral for --meth=taps (TAPS conversions
+                 are sparse, so collapsing costs specificity it can't repay).
+                 collapsed: C/T (and G/A) interchangeable, bwameth-compatible
+                 placement (sets -B 2).
+                 genomic: free only the conversion direction, scored as a full
+                 match, keep variants as mismatches (variant-aware: variants
+                 outside the conversion direction counted in NM; -B 4).
+                 neutral: free only the conversion direction but score it 0
+                 (tolerated, not rewarded); best for TAPS (variant-aware:
+                 variants counted in NM as in genomic; -B 4).
+                 In genomic/neutral a real variant in the conversion direction
+                 itself (C->T at a reference C) is indistinguishable from a
+                 conversion and is not counted in NM.
+   --meth-seed-prune[=spec30|baseline|off]
+                 prune the 3-letter alphabet's short, repetitive spurious SMEMs
+                 before SA resolution: ~30% faster --meth at ~0 accuracy cost
+                 vs truth (measured WGS/WES/em-seq, mapq>=20 accuracy identical).
+                 ON by default under --meth (spec30) -- --meth is bwa-mem3-native,
+                 so there is no upstream reference output to preserve. spec30:
+                 per-read two-regime rule; baseline: drop len<25 & SA-count>1;
+                 off: restore the un-pruned seeding (byte-identical). NOT
+                 byte-identical vs off. Env BWAMEM3_METH_SEED_PRUNE (off|spec30|
+                 baseline) overrides this flag for A/B testing.
+   --meth-tags SPEC
+                 which Bismark tags to emit: 'all' (default), 'none', a
+                 comma-separated list (XR,XG), or ^-prefixed exclusions (^XM).
+                 Comma-separated, NOT space-separated (a second word becomes
+                 the reference). An exclusion may be written ^XM or -XM; prefer
+                 -XM in scripts (bare ^ is a negated glob in zsh EXTENDED_GLOB).
+                 Unselected tags are not computed. XM:Z is a read-length string
+                 and dominates the BAM's aux payload; '^XM' drops it for callers
+                 that recompute from the reference (MethylDackel, biscuit).
+                 Keep XM for Bismark-family tools (bismark_methylation_extractor,
+                 methylKit, methtuple, DMRfinder, epialleleR).
+   --set-as-failed f|r
+                 flag alignments to the matching strand ('f' or 'r') as QC-fail (0x200)
+   --chimera-qc
+                 enable the bwameth.py-style longest-match <44% chimera heuristic
+                 (sets 0x200, clears 0x2, caps MAPQ at 1). Off by default; not in Bismark.
+Supplementary MAPQ rescoring (fg-labs extension):
+   --supp-rep-hard-cap INT
+                 force MAPQ=0 for supplementary alignments whose chain contains any seed
+                 with >=INT genome occurrences (i.e. the supp region is repetitive on its
+                 own). 0 disables (default). Typical values 5-20; lower = more aggressive.
+                 Primary MAPQ is unaffected.
+   --proper-pair-from-emitted
+                 derive the proper-pair FLAG bit (0x2) from the alignment actually
+                 emitted rather than the top-scoring one. bwa and bwa-mem2 both use
+                 the top-scoring one, so this deviates from both; --compat refuses
+                 it by default (override with --compat-allow-divergent). Has no
+                 effect unless the index has a .alt sidecar: the two differ only
+                 for reads with ALT hits [off]
+Seed ordering (fg-labs extension):
+   --seed-order STR
+                 seed emission order before chaining: off|local-longest [off]
+                 (advanced modes: global-longest, absorb-count, most-absorb; see docs)
+Input reader:
+   --legacy-reader
+                 use the legacy gzFile/kseq input reader instead of the default
+                 content-detecting fast reader (escape hatch / A-B baseline).
+Help:
+   --help        print this help message and exit
+Note: Please read the man page for detailed description of the command line and options.

@@ -1,0 +1,2107 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  merge_group:
+
+# Least-privilege GITHUB_TOKEN. Without this block the token inherits the
+# repository default, which -- depending on the org/repo setting -- can be
+# read/write across contents, issues, pull requests and more, far beyond what
+# any job here needs. Nothing in this workflow uses the token except
+# actions/checkout, so `contents: read` is the whole requirement:
+#
+#   - actions/upload-artifact and actions/cache authenticate with
+#     ACTIONS_RUNTIME_TOKEN, which the runner injects independently of
+#     `permissions:` -- they need no grant here.
+#   - codecov-action uploads tokenless (no `token:`/`use_oidc:` below), so it
+#     needs neither `id-token: write` nor a secret.
+#
+# release.yml is the counterexample worth keeping in view: it starts from
+# `permissions: {}` and grants `contents`/`pull-requests` write per job,
+# because its jobs genuinely differ. Here all three jobs need exactly
+# `contents: read`, so it is declared once at the workflow level.
+permissions:
+  contents: read
+
+jobs:
+  # Source-only lint; no toolchain, no build. Kept as its own job so the
+  # failure reads as "you wrote an NDEBUG gate" rather than being buried in a
+  # matrix row, and so it reports in seconds instead of after a full build.
+  ndebug-gate-lint:
+    name: NDEBUG gate lint (src/)
+    runs-on: ubuntu-latest
+    # Source-only lint that reports in seconds; a generous ceiling so only a
+    # genuinely hung runner trips it, never a slow-but-normal one.
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+
+      # Runs first: the lint's PASS is indistinguishable from the PASS a lint
+      # whose matcher has stopped matching prints, so the step below only means
+      # something once the matcher has been shown to still reject real gates.
+      - name: NDEBUG gate lint still detects gates
+        run: bash test/regression/ndebug_gate_lint_selftest.sh
+
+      - name: No NDEBUG preprocessor gates in src/
+        run: bash test/regression/ndebug_gate_lint.sh
+
+  avx2-floor-lint:
+    name: AVX2 floor (pre-AVX2 x86 refused)
+    runs-on: ubuntu-latest
+    # The pre-AVX2 x86 tiers (sse41/sse42/avx) were retired with the scalar
+    # mate-rescue path: batched kswv requires AVX2+, and a sub-AVX2 build would
+    # link the SSE kswv exit() stubs and abort at runtime. The Makefile must
+    # refuse those at configure time; this asserts the guard stays, so a
+    # crashing sub-AVX2 build can never be silently reintroduced.
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+
+      - name: AVX2 floor guard (positive control first, then refusals)
+        run: |
+          set -u
+          fail=0
+          # This job asserts the *arch* floor in isolation, so it must not trip
+          # the *compiler* floor first. ubuntu-latest ships gcc 13, which is
+          # below the compiler floor (gcc >= 15); that guard sits above the arch
+          # guard in the Makefile, so a bare `make arch=…` would hard-error with
+          # the compiler message and mask the arch refusal we are testing (the
+          # positive control would see neither a refusal nor build steps, and
+          # each pre-AVX2 tier would error with the wrong message). Opt out of
+          # the compiler floor so only the arch guard governs the outcome.
+          export ALLOW_UNSUPPORTED_COMPILER=1
+          # Positive control runs FIRST: a lint must prove its own mechanism
+          # before asserting on it (see .coderabbit.yaml's .github/workflows
+          # rule). A supported tier must PASS the parse-time floor guard.
+          #
+          # Exit status can't be the signal here: `make arch=avx2 --dry-run`
+          # exits non-zero anyway on this job's checkout (it fetches no
+          # submodules, and the recursive zlib-ng build step trips under -n).
+          # So assert the guard's two observable outcomes directly -- avx2 must
+          # NOT emit the refusal, and must get PAST parse into real build steps
+          # (compile commands / the zlib-ng target). If it does NEITHER, the
+          # Makefile broke before the guard and the refusal checks below would
+          # pass vacuously -- so fail loudly instead of swallowing it.
+          make arch=avx2 --dry-run >/tmp/avx2.out 2>&1 || true
+          if grep -q "no longer supported" /tmp/avx2.out; then
+            echo "FAIL: arch=avx2 wrongly hit the AVX2-floor refusal:"; cat /tmp/avx2.out; fail=1
+          elif grep -qE ' -c |zlib-ng' /tmp/avx2.out; then
+            echo "OK: arch=avx2 passes the floor guard and reaches build steps (positive control)"
+          else
+            echo "FAIL: 'make arch=avx2 --dry-run' neither refused nor reached build steps"
+            echo "      (Makefile broken before the floor guard? the refusals below would be vacuous):"
+            cat /tmp/avx2.out; fail=1
+          fi
+          # Refusals: each pre-AVX2 tier must hard-error with the floor message.
+          for a in sse41 sse42 avx; do
+            if make arch=$a --dry-run >/tmp/floor.out 2>&1; then
+              echo "FAIL: 'make arch=$a' did not error"; cat /tmp/floor.out; fail=1; continue
+            fi
+            if grep -q "no longer supported" /tmp/floor.out; then
+              echo "OK: arch=$a refused with the AVX2-floor message"
+            else
+              echo "FAIL: arch=$a errored but NOT with the floor message:"; cat /tmp/floor.out; fail=1
+            fi
+          done
+          # Custom arch selections (raw flags and arch=native) must not bypass
+          # the floor either. A sub-AVX2 flag (arch=-msse4.1) falls through to
+          # the raw ARCH_FLAGS=$(arch) branch, which would otherwise compile a
+          # build that crashes into the SSE-only kswv stubs at runtime. The
+          # compiler-probe guard must refuse it while a raw AVX2+ flag
+          # (arch=-mavx2) still passes. Positive control first (same
+          # --dry-run/exit-status caveat as arch=avx2 above).
+          make arch=-mavx2 --dry-run >/tmp/rawok.out 2>&1 || true
+          if grep -q "does not enable AVX2" /tmp/rawok.out; then
+            echo "FAIL: raw arch=-mavx2 wrongly hit the AVX2 probe refusal:"; cat /tmp/rawok.out; fail=1
+          elif grep -qE ' -c |zlib-ng' /tmp/rawok.out; then
+            echo "OK: raw AVX2+ arch=-mavx2 passes the probe and reaches build steps (positive control)"
+          else
+            echo "FAIL: 'make arch=-mavx2 --dry-run' neither passed the probe nor reached build steps:"; cat /tmp/rawok.out; fail=1
+          fi
+          if make arch=-msse4.1 --dry-run >/tmp/raw.out 2>&1; then
+            echo "FAIL: raw 'make arch=-msse4.1' did not error"; cat /tmp/raw.out; fail=1
+          elif grep -q "does not enable AVX2" /tmp/raw.out; then
+            echo "OK: raw sub-AVX2 arch=-msse4.1 refused by the AVX2 probe"
+          else
+            echo "FAIL: arch=-msse4.1 errored but NOT with the AVX2-probe message:"; cat /tmp/raw.out; fail=1
+          fi
+          # arch=native funnels through the same probe. On this AVX2 runner it
+          # must PASS (rejection only fires on a pre-AVX2 build host, which CI
+          # cannot provide; the -msse4.1 case above exercises the rejection).
+          make arch=native --dry-run >/tmp/native.out 2>&1 || true
+          if grep -q "does not enable AVX2" /tmp/native.out; then
+            echo "FAIL: arch=native wrongly refused on an AVX2 runner:"; cat /tmp/native.out; fail=1
+          elif grep -qE ' -c |zlib-ng' /tmp/native.out; then
+            echo "OK: arch=native passes the probe on an AVX2 host and reaches build steps"
+          else
+            echo "FAIL: 'make arch=native --dry-run' neither passed the probe nor reached build steps:"; cat /tmp/native.out; fail=1
+          fi
+          exit $fail
+
+  # Same shape and rationale as the job above, kept separate so the failure
+  # reads as "the opt-in macro list drifted" rather than as an NDEBUG finding.
+  debug-macro-flag-lint:
+    name: Opt-in debug macro list (ci.yml <-> src/)
+    runs-on: ubuntu-latest
+    # Source-only lint, seconds of work; ceiling catches a hung runner only.
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+
+      # Runs first, for the same reason as the NDEBUG job: an empty flag set
+      # satisfies every check over it, so PASS only means something once the
+      # extraction has been shown to still detect a drifted list.
+      - name: Macro list lint still detects drift
+        run: bash test/regression/debug_macro_flag_lint_selftest.sh
+
+      - name: Opt-in macro -D list matches the macros in src/
+        run: bash test/regression/debug_macro_flag_lint.sh
+
+  # Source-only lint: a test that defines its own calloc must be built with
+  # $(CALLOC_INTERPOSE_CXXFLAGS), or upstream GCC folds the replacement into a
+  # call to itself and the test hangs. No build lane here uses a GCC that folds
+  # (Ubuntu's g++ defaults to _FORTIFY_SOURCE=3, which dodges it), so the
+  # wiring is checked statically instead.
+  calloc-interpose-flag-lint:
+    name: Calloc-interposing tests build with -fno-builtin-malloc
+    runs-on: ubuntu-latest
+    # Source-only lint, seconds of work; ceiling catches a hung runner only.
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+
+      # Runs first: PASS only means something once the matcher has been shown
+      # to still reject a calloc-defining test built without the flag.
+      - name: Calloc flag lint still detects a missing flag
+        run: bash test/regression/calloc_interpose_flag_lint_selftest.sh
+
+      - name: Calloc-defining tests pass CALLOC_INTERPOSE_CXXFLAGS
+        run: bash test/regression/calloc_interpose_flag_lint.sh
+
+  # Same shape and rationale as the two jobs above: source-only, no toolchain,
+  # its own job so the failure reads as "your shell script is unformatted"
+  # rather than being buried in a matrix row. Runs in seconds.
+  shell-lint:
+    name: Shell lint (shellcheck + shfmt)
+    runs-on: ubuntu-latest
+    # Downloads two small pinned tools then lints; well under a minute normally.
+    timeout-minutes: 10
+    env:
+      # Pinned, and kept in lockstep with the constants at the top of
+      # test/regression/shell_lint.sh. ubuntu-latest ships a shellcheck of its
+      # own at a floating version; an upgrade there that adds a check would
+      # otherwise turn this job red on a pull request that never touched
+      # shell. The gate gets stricter only when someone bumps these.
+      SHELLCHECK_VERSION: "0.11.0"
+      SHFMT_VERSION: "v3.13.1"
+      SHELLCHECK_SHA256: "8c3be12b05d5c177a04c29e3c78ce89ac86f1595681cab149b65b97c4e227198"
+      SHFMT_SHA256: "fb096c5d1ac6beabbdbaa2874d025badb03ee07929f0c9ff67563ce8c75398b1"
+      # Turns a missing tool into a hard error instead of the SKIP that keeps
+      # `make test` working on a developer box. Without it a broken install
+      # step below would leave this job permanently, silently green.
+      SHELL_LINT_REQUIRED: "1"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+
+      # Checksum-verified for the same reason the actions above are pinned by
+      # commit hash rather than tag: a release asset can be replaced in place.
+      - name: Install pinned shellcheck and shfmt
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.local/bin"
+
+          curl --retry 3 --retry-delay 2 --retry-all-errors -fsSL -o /tmp/shellcheck.tar.xz \
+            "https://github.com/koalaman/shellcheck/releases/download/v${SHELLCHECK_VERSION}/shellcheck-v${SHELLCHECK_VERSION}.linux.x86_64.tar.xz"
+          echo "${SHELLCHECK_SHA256}  /tmp/shellcheck.tar.xz" | sha256sum -c -
+          tar -xJf /tmp/shellcheck.tar.xz -C /tmp
+          install -m 0755 "/tmp/shellcheck-v${SHELLCHECK_VERSION}/shellcheck" "$HOME/.local/bin/shellcheck"
+
+          curl --retry 3 --retry-delay 2 --retry-all-errors -fsSL -o /tmp/shfmt \
+            "https://github.com/mvdan/sh/releases/download/${SHFMT_VERSION}/shfmt_${SHFMT_VERSION}_linux_amd64"
+          echo "${SHFMT_SHA256}  /tmp/shfmt" | sha256sum -c -
+          install -m 0755 /tmp/shfmt "$HOME/.local/bin/shfmt"
+
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Report tool versions
+        run: |
+          shellcheck --version
+          shfmt --version
+
+      # Runs first, for the same reason as the two lint jobs above: this gate's
+      # PASS is indistinguishable from the PASS it would print if it had
+      # stopped checking anything, so the step below only means something once
+      # the gate has been shown to still reject bad scripts.
+      - name: External timer discovery respects platform and path
+        run: bash test/regression/time_command_selftest.sh
+      - name: Shell lint still detects bad scripts
+        run: bash test/regression/shell_lint_selftest.sh
+
+      - name: Tracked shell scripts are shellcheck-clean and shfmt-formatted
+        run: bash test/regression/shell_lint.sh
+
+  # Fourth source-only lint, same shape as the three above. Kept separate so the
+  # failure reads as "a regression script runs nowhere" on its own line.
+  regression-coverage-lint:
+    name: Regression scripts are run by CI
+    runs-on: ubuntu-latest
+    # Source-only lint, seconds of work; ceiling catches a hung runner only.
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+
+      - name: Coverage lint still detects an unrun script
+        run: bash test/regression/regression_coverage_lint_selftest.sh
+
+      - name: Every regression script is run by CI
+        run: bash test/regression/regression_coverage_lint.sh
+
+  # Same shape again. Separate so the failure reads as "the regression README
+  # went stale" rather than as a finding about src/.
+  readme-contract-lint:
+    name: Regression README contract (README <-> test/regression/)
+    runs-on: ubuntu-latest
+    # Source-only lint, seconds of work; ceiling catches a hung runner only.
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+
+      # Runs first, for the same reason as the three jobs above: deciding which
+      # scripts read no environment is a heuristic over shell text, and a
+      # heuristic that has stopped matching reports a clean README.
+      - name: README lint still detects drift
+        run: bash test/regression/readme_contract_lint_selftest.sh
+
+      - name: README still describes the regression scripts
+        run: bash test/regression/readme_contract_lint.sh
+
+  # Same shape again. Separate so the failure reads as "the rescue developer
+  # docs went stale" rather than as a build or test finding.
+  rescue-docs-lint:
+    name: Rescue developer docs (pages, knob list <-> src/)
+    runs-on: ubuntu-latest
+    # Source-only lint, seconds of work; ceiling catches a hung runner only.
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+
+      # Runs first, for the same reason as the jobs above: an extraction that
+      # has stopped extracting satisfies every check over what it extracted.
+      - name: Rescue docs lint still detects drift
+        run: bash test/regression/rescue_docs_lint_selftest.sh
+
+      - name: Rescue docs match the source (pages, knob list, gates)
+        run: bash test/regression/rescue_docs_lint.sh
+
+  build-and-test:
+    strategy:
+      fail-fast: false
+      # Each row carries `artifact_slug` (a-z0-9-) alongside the human-
+      # friendly `name`. Artifact uploads use the slug to keep names URL-
+      # safe and free of spaces / parens; job titles still use `name`.
+      matrix:
+        include:
+          - os: ubuntu-latest
+            arch_flag: "avx2"
+            use_mimalloc: "1"
+            canonical: true
+            run_integration: true
+            name: "Linux x86_64 AVX2 (mimalloc)"
+            artifact_slug: "linux-x86_64-avx2-mimalloc"
+          - os: ubuntu-latest
+            arch_flag: "avx2"
+            use_mimalloc: "0"
+            name: "Linux x86_64 AVX2 (no-mimalloc)"
+            artifact_slug: "linux-x86_64-avx2-no-mimalloc"
+          - os: ubuntu-24.04-arm
+            arch_flag: ""
+            use_mimalloc: "1"
+            run_integration: true
+            name: "Linux ARM64 (mimalloc)"
+            artifact_slug: "linux-arm64-mimalloc"
+          - os: macos-latest
+            arch_flag: ""
+            use_mimalloc: "1"
+            run_integration: true
+            # macOS uses Apple clang (its `g++`/`clang++` are Apple clang), which
+            # is above the Apple-clang floor — no llvm.sh install needed here.
+            cxx: "clang++"
+            cc: "clang"
+            name: "macOS ARM64 (mimalloc)"
+            artifact_slug: "macos-arm64-mimalloc"
+          - os: ubuntu-latest
+            arch_flag: ""
+            use_mimalloc: "1"
+            run_integration: true
+            # BASELINE_ARCH for the single-binary build (the steps default an
+            # unset baseline_arch to avx2 too). Spelled out on this row so the
+            # key is declared in the matrix and its use type-checks.
+            baseline_arch: "avx2"
+            name: "Linux x86_64 single-binary (mimalloc)"
+            artifact_slug: "linux-x86_64-single-mimalloc"
+          # gcc build-compatibility lane. The rest of the matrix builds with
+          # clang-19 (the shipping/benchmarked compiler); this one row keeps the
+          # g++ build exercised. g++ on ubuntu-latest is below the compiler floor,
+          # so it opts out with ALLOW_UNSUPPORTED_COMPILER=1 — deliberate here.
+          - os: ubuntu-latest
+            arch_flag: "avx2"
+            use_mimalloc: "1"
+            run_integration: true
+            cxx: "g++"
+            cc: "gcc"
+            allow_unsupported: "1"
+            name: "Linux x86_64 AVX2 (gcc compat)"
+            artifact_slug: "linux-x86_64-avx2-gcc-compat"
+
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    # Heaviest job here: the canonical row runs the full regression suite on
+    # top of the mimalloc build plus reference download/index. Normal rows
+    # finish in a few minutes; the canonical row runs longest. Sized well above
+    # that so a hung runner fails fast instead of at the 6h default, without
+    # flaking a slow row.
+    timeout-minutes: 45
+
+    # Compiler is set per row: CXX defaults to clang-19 (installed from
+    # apt.llvm.org below), overridden to g++ on the gcc-compat row. CC and the
+    # compiler-floor opt-out are provided here at the job level so every `make`
+    # invocation in the job (main build, test binaries, ASAN, integration)
+    # inherits them without repeating the flags on each command line. The gcc
+    # row is below the floor by design, so it sets allow_unsupported: "1".
+    env:
+      # CXX and CC at the job level so EVERY make invocation inherits them,
+      # including nested sub-makes (e.g. the integration step's `make -C ..` to
+      # build the reference binary) that don't pass the compiler explicitly.
+      # Command-line CXX=/CC= on individual steps still override these.
+      # Steps pass the row's compiler as CXX="$CXX" (this value) and read the
+      # other matrix fields through step-level env (MATRIX_*), so no matrix
+      # value is spliced into a run: script as template text.
+      CXX: ${{ matrix.cxx || 'clang++-19' }}
+      CC: ${{ matrix.cc || 'clang-19' }}
+      ALLOW_UNSUPPORTED_COMPILER: ${{ matrix.allow_unsupported || '0' }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          # Do not leave the GITHUB_TOKEN in .git/config after checkout. The
+          # steps that follow run the repository's own build scripts and the
+          # vendored submodules' configure/make, none of which does any git
+          # operation needing auth -- so a persisted credential is reachable
+          # by that code for no benefit. `submodules: recursive` is unaffected;
+          # checkout authenticates the submodule fetch inline. profiling-build
+          # below already set this; all four checkouts now agree.
+          persist-credentials: false
+          submodules: recursive
+
+      - name: Install dependencies (Linux)
+        if: runner.os == 'Linux'
+        # libomp-dev is required so `clang++ -fopenmp` can find -lomp when
+        # building the test framework on the AVX2 clang matrix row. On g++
+        # rows it's unused — libgomp ships with g++.
+        #
+        # libdeflate-dev exercises the htslib_static.mk transitive-deps
+        # path: htslib's configure auto-detects libdeflate and libhts.a
+        # then references libdeflate_* symbols that resolve via -ldeflate
+        # from $(HTSLIB_static_LIBS). Without this on the runner, the
+        # libdeflate-enabled link path is invisible to CI.
+        uses: awalsh128/cache-apt-pkgs-action@acb598e5ddbc6f68a970c5da0688d2f3a9f04d05 # v1.6.0
+        with:
+          packages: zlib1g-dev libdeflate-dev bwa autoconf automake samtools libomp-dev
+          version: 1.1
+
+      - name: Install dependencies (macOS)
+        if: runner.os == 'macOS'
+        run: brew install bwa autoconf automake libomp libdeflate
+
+      - name: Install clang-19 (Linux)
+        # The matrix builds with clang-19 by default (see the action for why and
+        # how it is installed). Skipped on the gcc-compat lane, which
+        # deliberately builds with the runner's g++ + ALLOW_UNSUPPORTED_COMPILER=1.
+        if: runner.os == 'Linux' && matrix.cxx != 'g++'
+        uses: ./.github/actions/install-clang-19
+
+      - name: Verify CMake is available
+        run: cmake --version
+
+      - name: Build bwa-mem3
+        # For arch_flag="" rows the build goes through the single: target,
+        # which honors BASELINE_ARCH (defaults to avx2; override per-row via
+        # matrix.baseline_arch). On ARM rows BASELINE_ARCH is harmless — the
+        # single: recipe short-circuits to the arm64 build before consulting
+        # it. On rows that pin arch=… we hit a single-arch build that bypasses
+        # single: entirely, so BASELINE_ARCH is not used and is omitted.
+        env:
+          MATRIX_ARCH_FLAG: ${{ matrix.arch_flag }}
+          MATRIX_BASELINE_ARCH: ${{ matrix.baseline_arch || 'avx2' }}
+          MATRIX_USE_MIMALLOC: ${{ matrix.use_mimalloc }}
+        run: |
+          if [ "$MATRIX_ARCH_FLAG" = "" ]; then
+            make -j"$(nproc 2>/dev/null || sysctl -n hw.ncpu)" \
+              BASELINE_ARCH="$MATRIX_BASELINE_ARCH" \
+              CXX="$CXX" USE_MIMALLOC="$MATRIX_USE_MIMALLOC"
+          else
+            make -j"$(nproc)" \
+              arch="$MATRIX_ARCH_FLAG" \
+              CXX="$CXX" USE_MIMALLOC="$MATRIX_USE_MIMALLOC"
+          fi
+
+      - name: Verify binary
+        run: ./bwa-mem3 version
+
+      - name: Verify LTO mode
+        # The default build links bwa-mem3 with LTO only when the toolchain can
+        # (Makefile LTO block), and otherwise builds without it after a NOTE --
+        # so a clang row that lost ld.lld would stay green while testing a
+        # binary that does not ship. Assert the resolved mode instead: full LTO
+        # on the Linux clang rows (install-clang-19 installs lld-19), off on the
+        # gcc and macOS rows. `make -s print-BWA_LTO_MODE` re-runs the same
+        # parse-time probe with this row's compiler; it compiles nothing.
+        # The mode alone does not prove the link used it, so the step also
+        # dry-runs this row's build with src/main.o made newer than the binary
+        # (its timestamp is restored afterwards) and checks that the one
+        # bwa-mem3 link line carries that mode's flags. `-W` would not do: make
+        # does not pass it to the recursive makes both build paths go through.
+        env:
+          MATRIX_CXX: ${{ matrix.cxx }}
+          MATRIX_ARCH_FLAG: ${{ matrix.arch_flag }}
+          MATRIX_BASELINE_ARCH: ${{ matrix.baseline_arch || 'avx2' }}
+          MATRIX_USE_MIMALLOC: ${{ matrix.use_mimalloc }}
+        run: |
+          if [ "$RUNNER_OS" = Linux ] && [ "$MATRIX_CXX" != g++ ]; then expected=full; else expected=off; fi
+          got=$(make -s print-BWA_LTO_MODE CXX="$CXX" | tail -n 1)
+          echo "LTO mode: $got (expected $expected)"
+          if [ "$got" != "$expected" ]; then
+            echo "::error::LTO mode is '$got', expected '$expected' for this row"
+            exit 1
+          fi
+          if [ "$MATRIX_ARCH_FLAG" = "" ]; then
+            build_arg="BASELINE_ARCH=$MATRIX_BASELINE_ARCH"
+          else
+            build_arg="arch=$MATRIX_ARCH_FLAG"
+          fi
+          stamp="$RUNNER_TEMP/main.o.stamp"
+          dry="$RUNNER_TEMP/lto-link-dry-run.txt"
+          touch -r src/main.o "$stamp"
+          trap 'touch -r "$stamp" src/main.o' EXIT
+          touch src/main.o
+          make -n "$build_arg" CXX="$CXX" USE_MIMALLOC="$MATRIX_USE_MIMALLOC" > "$dry" 2>&1
+          link=$(grep -E -- ' -o bwa-mem3[^ ]*$' "$dry" || true)
+          n=$(printf '%s' "$link" | grep -c . || true)
+          if [ "$n" -ne 1 ]; then
+            echo "::error::expected one bwa-mem3 link line in the dry run, found $n"
+            exit 1
+          fi
+          if [ "$expected" = off ]; then
+            if printf '%s\n' "$link" | grep -q -- -flto; then
+              echo "::error::LTO mode is off but the bwa-mem3 link line has -flto"
+              exit 1
+            fi
+          else
+            for f in "-flto=$expected" -ffat-lto-objects -fuse-ld=lld; do
+              if ! printf '%s\n' "$link" | grep -q -- " $f\( \|$\)"; then
+                echo "::error::the bwa-mem3 link line lacks $f for LTO mode '$expected'"
+                exit 1
+              fi
+            done
+          fi
+          echo "bwa-mem3 link line carries LTO mode '$expected'"
+
+      # `./bwa-mem3 version` above only proves the binary runs. The regression
+      # script asserts what the banner actually says -- the SIMD floor and
+      # runtime tier lines, and that BWAMEM3_FORCE_TIER downgrades the runtime
+      # line. It was wired only into `make test`, which no workflow invokes, so
+      # until now it ran nowhere in CI. Every row rather than the canonical one:
+      # the lines it checks are exactly what differs across arch and floor.
+      #
+      # EXPECTED_FLOOR makes the floor line an assertion rather than a presence
+      # check -- without it the row only proves the banner has a floor, not that
+      # it names the tier this row was built for. The script skips the
+      # comparison when EXPECTED_FLOOR is empty, so the arch_flag="" rows (ARM,
+      # macOS, single-binary) still run the rest of the checks.
+      - name: Version banner regression
+        env:
+          MATRIX_ARCH_FLAG: ${{ matrix.arch_flag }}
+        run: BWA_MEM3=./bwa-mem3 EXPECTED_FLOOR="$MATRIX_ARCH_FLAG" bash test/regression/version_banner.sh
+
+      - name: Argument range validation (-E / -I reject non-positive, -O negative)
+        # -E 0 (cal_max_gap divide-by-zero, arch-divergent UB), -I mean,0
+        # (mem_pair divide-by-zero, NaN pairing collapse) and a negative -O
+        # (inexact SIMD Smith-Waterman) must be rejected at parse with an
+        # ERROR: message rather than silently mis-aligning.
+        run: BWA_MEM3=./bwa-mem3 bash test/regression/arg_range_validation.sh
+
+      - name: Build doctest framework and unit binary
+        # Invoke via the parent `test-binaries` target so ARCH_FLAGS
+        # propagate from libbwa.a's build into the test CXXFLAGS. Ensures
+        # BWA_TESTS_HAVE_KSWV in kswv_runner.h evaluates consistently
+        # between libbwa.a and the test binary (notably: sse41 row has
+        # no kswv::getScores8 symbol, so tests must be compiled out).
+        # For arch_flag="" rows (ARM, macOS, single-binary x86), the parent
+        # build auto-selects ARCH_FLAGS via IS_ARM (ARM) or falls back to
+        # the file-default -msse4.1 floor (x86 single-binary, which compiled
+        # all tier kernels separately; the test TU compiles at sse41 here
+        # regardless of BASELINE_ARCH, so kswv tests gate on BWA_TESTS_HAVE_KSWV
+        # and skip when the test TU lacks __AVX2__/__AVX512BW__).
+        # USE_MIMALLOC is the row's, as on every later libbwa.a build: left at
+        # the default it rebuilt libbwa.a with mimalloc on the use_mimalloc="0"
+        # row (and linked the unit binary against that build). The arch=-less
+        # build on the x86 single-binary row still rebuilds libbwa.a at the
+        # SSE4.1 floor, and the next step's arch=$BASELINE_ARCH build rebuilds it
+        # back; that is the price of the SSE4.1 unit binary described above.
+        env:
+          MATRIX_ARCH_FLAG: ${{ matrix.arch_flag }}
+          MATRIX_USE_MIMALLOC: ${{ matrix.use_mimalloc }}
+        run: |
+          if [ "$MATRIX_ARCH_FLAG" = "" ]; then
+            make -j"$(nproc 2>/dev/null || sysctl -n hw.ncpu)" test-binaries \
+              CXX="$CXX" USE_MIMALLOC="$MATRIX_USE_MIMALLOC"
+          else
+            make -j"$(nproc 2>/dev/null || sysctl -n hw.ncpu)" test-binaries \
+              arch="$MATRIX_ARCH_FLAG" CXX="$CXX" USE_MIMALLOC="$MATRIX_USE_MIMALLOC"
+          fi
+
+      - name: Run unit tests (all rows)
+        env:
+          BWA_MEM3_TEST_MATRIX_ROW: ${{ matrix.name }}
+          # Every row's floor tier has a lane-compaction driver (avx2 on x86, neon on
+          # arm64); require it, so the compaction equivalence tests cannot skip there.
+          BWA_REQUIRE_COMPACTION_TIER: ${{ runner.arch == 'X64' && 'avx2' || 'neon' }}
+          JOB_INDEX: ${{ strategy.job-index }}
+        # `--reporters=junit --out=…` writes JUnit XML to the file and
+        # nothing to stdout. doctest itself prints the failing-assertion
+        # summary to stderr before exiting non-zero, so the per-step log
+        # already surfaces the diagnosis; the JUnit XML is only consumed
+        # via the upload-artifact step below.
+        run: |
+          ./test/bwa_mem3_tests_unit \
+            --reporters=junit \
+            --out="unit-results-${JOB_INDEX}.xml"
+
+      - name: Upload unit-test results
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          # Sanitize matrix.name (contains spaces and parens like
+          # "Linux x86_64 AVX2 (mimalloc)") into a hyphenated artifact
+          # name. upload-artifact@v7 technically allows spaces and parens
+          # but a sanitized name keeps URLs and downloads clean.
+          name: unit-results-${{ matrix.artifact_slug }}
+          path: unit-results-*.xml
+
+      - name: Zero-sequence index loads when calloc(0) returns NULL
+        # A standalone binary, not a doctest case: it interposes calloc so a
+        # zero-size request returns NULL, which is the only way to tell a
+        # correct allocation guard from an unconditional one -- glibc and macOS
+        # libmalloc both hand back non-NULL there, so on the real allocator the
+        # buggy and fixed code are indistinguishable. Interposing inside the
+        # doctest binary would redirect every other test case's allocations
+        # through it, hence the separate executable. Run on every row so the
+        # interposition itself is exercised on each toolchain; the test fails
+        # loudly rather than silently passing if it is not in effect.
+        env:
+          MATRIX_ARCH_FLAG: ${{ matrix.arch_flag }}
+          MATRIX_BASELINE_ARCH: ${{ matrix.baseline_arch || 'avx2' }}
+          MATRIX_USE_MIMALLOC: ${{ matrix.use_mimalloc }}
+        run: |
+          if [ "$MATRIX_ARCH_FLAG" = "" ]; then
+            make -j"$(nproc 2>/dev/null || sysctl -n hw.ncpu)" bns_zero_calloc_test \
+              arch="$MATRIX_BASELINE_ARCH" \
+              CXX="$CXX" USE_MIMALLOC="$MATRIX_USE_MIMALLOC"
+          else
+            make -j"$(nproc 2>/dev/null || sysctl -n hw.ncpu)" bns_zero_calloc_test \
+              arch="$MATRIX_ARCH_FLAG" CXX="$CXX" USE_MIMALLOC="$MATRIX_USE_MIMALLOC"
+          fi
+          ./bns_zero_calloc_test
+
+      - name: Alloc-guard regression tests (overflow / negative-size / OOM)
+        # Standalone binaries pinning the allocation and size-arithmetic guard
+        # paths, which no workflow ran until now (they were reachable only
+        # from `make test`, which no workflow invokes). Each forks a child
+        # that must abort with a specific diagnostic; the parent verifies:
+        #   - read_arena_overflow_test: read_arena_dup(len=SIZE_MAX) must
+        #     abort with "read field length overflows size_t".
+        #   - packed_text_neg_nbases_test: PackedText(n_bases=-1) must abort
+        #     with "negative n_bases".
+        #   - packed_text_overflow_nbases_test: PackedText(n_bases=INT64_MAX)
+        #     must abort with "too large", not the generic "too small"
+        #     message an unguarded (n_bases + 3) >> 2 overflow happens to
+        #     produce.
+        #   - mem_gen_alt_zero_calloc_test: mem_gen_alt with a->n==0 must
+        #     return cleanly even when calloc(0) returns NULL.
+        # All four link libbwa.a, so they need the same arch/CXX propagation
+        # as bns_zero_calloc_test above, plus USE_MIMALLOC: the build-flags
+        # stamp keys on CPPFLAGS (which carries -DUSE_MIMALLOC=1), so omitting
+        # it lets the default USE_MIMALLOC=1 rebuild libbwa.a with mimalloc on
+        # the use_mimalloc="0" row -- the row would then never exercise the
+        # no-mimalloc build. Carry the row's setting so it does.
+        env:
+          MATRIX_ARCH_FLAG: ${{ matrix.arch_flag }}
+          MATRIX_BASELINE_ARCH: ${{ matrix.baseline_arch || 'avx2' }}
+          MATRIX_USE_MIMALLOC: ${{ matrix.use_mimalloc }}
+        run: |
+          if [ "$MATRIX_ARCH_FLAG" = "" ]; then
+            make -j"$(nproc 2>/dev/null || sysctl -n hw.ncpu)" read_arena_overflow_test packed_text_neg_nbases_test \
+              packed_text_overflow_nbases_test mem_gen_alt_zero_calloc_test \
+              arch="$MATRIX_BASELINE_ARCH" \
+              CXX="$CXX" USE_MIMALLOC="$MATRIX_USE_MIMALLOC"
+          else
+            make -j"$(nproc 2>/dev/null || sysctl -n hw.ncpu)" read_arena_overflow_test packed_text_neg_nbases_test \
+              packed_text_overflow_nbases_test mem_gen_alt_zero_calloc_test \
+              arch="$MATRIX_ARCH_FLAG" CXX="$CXX" USE_MIMALLOC="$MATRIX_USE_MIMALLOC"
+          fi
+          ./read_arena_overflow_test
+          ./packed_text_neg_nbases_test
+          ./packed_text_overflow_nbases_test
+          ./mem_gen_alt_zero_calloc_test
+      - name: err_fgets reports EOF as EOF, not a stale errno
+        # A forked death-test: err_fgets aborts via _err_fatal_simple on a NULL
+        # fgets return, and fgets returns NULL for clean EOF as well as error
+        # (errno unset on EOF). The child triggers the EOF abort; the parent
+        # asserts the diagnostic names "Unexpected end of file", not a leftover
+        # strerror. Reachable only from `make test` otherwise; run on every row.
+        # Built at the row's arch like the sibling libbwa.a links (bns_zero_calloc_test,
+        # kopen_pipe_status_test): with no arch= the x86 flags fall to the SSE4.1
+        # floor, which rewrites .build-flags and rebuilds libbwa.a, here and
+        # again at the next step that passes the row's arch.
+        env:
+          MATRIX_ARCH_FLAG: ${{ matrix.arch_flag }}
+          MATRIX_BASELINE_ARCH: ${{ matrix.baseline_arch || 'avx2' }}
+          MATRIX_USE_MIMALLOC: ${{ matrix.use_mimalloc }}
+        run: |
+          if [ "$MATRIX_ARCH_FLAG" = "" ]; then
+            make -j"$(nproc 2>/dev/null || sysctl -n hw.ncpu)" err_fgets_eof_test \
+              arch="$MATRIX_BASELINE_ARCH" CXX="$CXX" USE_MIMALLOC="$MATRIX_USE_MIMALLOC"
+          else
+            make -j"$(nproc 2>/dev/null || sysctl -n hw.ncpu)" err_fgets_eof_test \
+              arch="$MATRIX_ARCH_FLAG" CXX="$CXX" USE_MIMALLOC="$MATRIX_USE_MIMALLOC"
+          fi
+          ./err_fgets_eof_test
+
+      - name: Fast-reader batch reader safety and coverage
+        # Standalone tests for the fast_reader stack and bseq_read_fast adapter,
+        # which no workflow ran until now (they were reachable only from
+        # `make test`). Four checks:
+        #   - fast_reader_selftest: codec round-trips (plain/gzip/multi-member
+        #     gzip/BGZF) plus the truncated-stream contract -- a mid-member
+        #     truncation must surface fast_reader_read == -1, never a short clean
+        #     read that the layer above reads as EOF.
+        #   - bseq_read_pe_oob_test (ASan): the paired-end odd-capacity
+        #     out-of-bounds regression -- a paired iteration writes two records
+        #     but capacity was checked once, so an odd initial estimate overran
+        #     the buffer by one. Built with ASan so any regression aborts.
+        #   - bseq_read_comment_copy_test: the copy_comment/-C gate (comment
+        #     copied through only when requested AND present), across SE/PE.
+        #   - bseq_read_truncated_gzip_test: the end-to-end truncation contract --
+        #     a mid-member-truncated .fq.gz must abort (err_fatal) through the full
+        #     fast_reader -> fr_fastq -> bseq_read_fast chain, not swallow the
+        #     corruption as clean EOF. Forked: the child must die by SIGABRT.
+        #   - fr_fastq_diff_test: fr_fastq vs kseq, byte-identical record parsing,
+        #     built with the reader's shipped flags (-O3 plus the arch flags).
+        # Reader TUs only (no libbwa link); run on every row for toolchain
+        # coverage. fr_fastq_diff_test compiles with the row's arch flags and
+        # depends on .build-flags, so the row's arch= and USE_MIMALLOC are passed:
+        # it then checks the reader at the row's shipped ISA, and the stamp stays
+        # at the row's flags instead of a bare make's defaults.
+        env:
+          MATRIX_ARCH_FLAG: ${{ matrix.arch_flag }}
+          MATRIX_BASELINE_ARCH: ${{ matrix.baseline_arch || 'avx2' }}
+          MATRIX_USE_MIMALLOC: ${{ matrix.use_mimalloc }}
+        run: |
+          if [ "$MATRIX_ARCH_FLAG" = "" ]; then row_arch="$MATRIX_BASELINE_ARCH"; else row_arch="$MATRIX_ARCH_FLAG"; fi
+          make fast_reader_selftest bseq_read_pe_oob_test bseq_read_comment_copy_test bseq_read_truncated_gzip_test fr_fastq_diff_test \
+            arch="$row_arch" CXX="$CXX" USE_MIMALLOC="$MATRIX_USE_MIMALLOC"
+          ./fast_reader_selftest
+          ./bseq_read_pe_oob_test
+          ./bseq_read_comment_copy_test
+          ./bseq_read_truncated_gzip_test
+          ./fr_fastq_diff_test
+      - name: SoA pack matches the scalar fill (x86 8-bit batch wrappers)
+        # Header-only standalone doctest binary: for randomized lane groups it
+        # builds the AVX2 (and, on an AVX-512BW host, the AVX-512BW) 8-bit SoA
+        # input with x86_soa_pack and asserts memcmp equality against the scalar
+        # per-base fill it replaced, every pad row and a canary row included.
+        # Built at -march=native, independent of arch_flag; rows without AVX2
+        # (arm64) compile it to a recorded skip. Its object still depends on
+        # .build-flags, so the row's arch= and USE_MIMALLOC are passed to keep
+        # the stamp at the row's flags (a bare make rewrote it, and the next
+        # libbwa.a link rebuilt the library). arch= does not reach its compile
+        # line; USE_MIMALLOC only sets -DUSE_MIMALLOC, which the test does not read.
+        env:
+          MATRIX_ARCH_FLAG: ${{ matrix.arch_flag }}
+          MATRIX_BASELINE_ARCH: ${{ matrix.baseline_arch || 'avx2' }}
+          MATRIX_USE_MIMALLOC: ${{ matrix.use_mimalloc }}
+        run: |
+          if [ "$MATRIX_ARCH_FLAG" = "" ]; then arch="$MATRIX_BASELINE_ARCH"; else arch="$MATRIX_ARCH_FLAG"; fi
+          make x86_soa_pack_test arch="$arch" CXX="$CXX" USE_MIMALLOC="$MATRIX_USE_MIMALLOC"
+          ./x86_soa_pack_test
+
+      - name: kvec growth aborts on realloc failure
+        # Header-only standalone binary, forked like a death test: it forces the
+        # realloc behind kvec.h's growth macros to fail and asserts the child
+        # aborts with an out-of-memory diagnostic (SIGABRT) rather than leaking
+        # the old buffer and writing through the NULL realloc returns. On the
+        # real allocator realloc effectively never hands back NULL (overcommit +
+        # the OOM killer), so only a forced failure distinguishes the guarded
+        # path from the unguarded one. Arch-independent (pure C control flow, no
+        # SIMD), so it needs no arch_flag row-branching; CC comes from the
+        # job-level env.
+        run: |
+          make kvec_alloc_fail_test
+          ./kvec_alloc_fail_test
+
+      - name: klib headers abort on allocation failure
+        # Same shape as the kvec check, for the other vendored klib headers
+        # (kbtree.h, kseq.h, ksort.h): each carries a self-contained
+        # out-of-memory abort behind its node/buffer allocations, and this
+        # forked, header-only binary forces a calloc, a malloc and a realloc
+        # guard across the three headers to fail (fail-once) and asserts SIGABRT
+        # with the diagnostic rather than a NULL write.
+        # Arch-independent like the kvec check; CC comes from the job-level env.
+        run: |
+          make klib_alloc_fail_test
+          ./klib_alloc_fail_test
+
+      - name: kopen pipe child status propagation
+        # Standalone binary exercising the `<cmd` pipe input path in
+        # src/kopen.cpp (kopen/kclose): the byte-identity fixtures are plain
+        # files, so nothing else covers the opener. It pins that kclose reaps
+        # the producer and returns its non-zero exit status, so a `<cmd` that
+        # dies mid-stream or never execs cannot masquerade as a clean EOF.
+        # Synthetic producers (echo/false/missing command); no fixture.
+        #
+        # This build DOES need arch/CXX propagation, same as bns_zero_calloc_test
+        # above: a bare `make` with no `arch=` on x86 falls back to the sse4.1
+        # floor (the Makefile's default ARCH_FLAGS), which differs from most
+        # rows' actual arch and changes the `.build-flags` stamp -- forcing
+        # libbwa.a to rebuild mid-job at the wrong tier. A later bare `make` in
+        # test/run_unit_tests.sh then relinks bwa_mem3_tests_unit against that
+        # rebuilt library without htslib's transitive libdeflate flags
+        # (HTSLIB_static_LIBS isn't threaded through that invocation), and the
+        # link fails. Passing the row's own arch keeps this build from ever
+        # disturbing shared state the rest of the job depends on. USE_MIMALLOC is
+        # carried from the row for the same reason: the .build-flags stamp keys on
+        # CPPFLAGS (which carries -DUSE_MIMALLOC=1), so omitting it lets the default
+        # USE_MIMALLOC=1 rebuild libbwa.a with mimalloc on the use_mimalloc="0" row.
+        env:
+          MATRIX_ARCH_FLAG: ${{ matrix.arch_flag }}
+          MATRIX_BASELINE_ARCH: ${{ matrix.baseline_arch || 'avx2' }}
+          MATRIX_USE_MIMALLOC: ${{ matrix.use_mimalloc }}
+        run: |
+          if [ "$MATRIX_ARCH_FLAG" = "" ]; then
+            make -j"$(nproc 2>/dev/null || sysctl -n hw.ncpu)" kopen_pipe_status_test \
+              arch="$MATRIX_BASELINE_ARCH" \
+              CXX="$CXX" \
+              USE_MIMALLOC="$MATRIX_USE_MIMALLOC"
+          else
+            make -j"$(nproc 2>/dev/null || sysctl -n hw.ncpu)" kopen_pipe_status_test \
+              arch="$MATRIX_ARCH_FLAG" \
+              CXX="$CXX" USE_MIMALLOC="$MATRIX_USE_MIMALLOC"
+          fi
+          ./kopen_pipe_status_test
+
+      - name: kopen pipe end-to-end status propagation (mem CLI)
+        # Complements the standalone test above: exercises the full `mem` CLI
+        # exit code and diagnostic (src/fastmap.cpp main_mem), not just
+        # kopen/kclose in isolation. Uses the already-built ./bwa-mem3 binary
+        # from the "Build bwa-mem3" step above -- no rebuild, so no arch
+        # propagation is needed here.
+        run: bash test/kopen_pipe_e2e_test.sh ./bwa-mem3 test/fixtures
+
+      - name: CLI -R/-H escape and -p empty-batch safety
+        # Standalone tests for two CLI-input helpers in src/bwa.cpp that the
+        # byte-identity fixtures never reach: bwa_escape (a trailing backslash
+        # in -R/-H text must not read/write past the NUL) and bseq_classify
+        # (the -p interleaved path can hand it an empty batch -> must not deref
+        # seqs[0]). Asserts against hardcoded expected strings (independent
+        # oracle). Links libbwa.a, so arch/CXX propagate like bns_zero_calloc.
+        env:
+          MATRIX_ARCH_FLAG: ${{ matrix.arch_flag }}
+          MATRIX_BASELINE_ARCH: ${{ matrix.baseline_arch || 'avx2' }}
+          MATRIX_USE_MIMALLOC: ${{ matrix.use_mimalloc }}
+        run: |
+          if [ "$MATRIX_ARCH_FLAG" = "" ]; then
+            make -j"$(nproc 2>/dev/null || sysctl -n hw.ncpu)" cli_arg_safety_test \
+              arch="$MATRIX_BASELINE_ARCH" \
+              CXX="$CXX" USE_MIMALLOC="$MATRIX_USE_MIMALLOC"
+          else
+            make -j"$(nproc 2>/dev/null || sysctl -n hw.ncpu)" cli_arg_safety_test \
+              arch="$MATRIX_ARCH_FLAG" CXX="$CXX" USE_MIMALLOC="$MATRIX_USE_MIMALLOC"
+          fi
+          ./cli_arg_safety_test
+
+      - name: -H header ingestion (seekable, non-seekable pipe, oversize)
+        # bwa_insert_header_file: covers the batched @-line assembly, the
+        # non-seekable-stream path (a pipe, where the old fseek/ftell sizing
+        # silently dropped the whole -H file), and the oversize-line fatal.
+        # Built via test/Makefile; no SIMD kernels, so no arch propagation.
+        run: |
+          make -C test header_insert_test CXX="$CXX"
+          ./test/header_insert_test
+
+      - name: pwrite_all_status write-the-whole-buffer contract
+        # Header-only io_utils.h core shared by pwrite_all (fatal) and the
+        # emit_0123 OpenMP-region caller: a good write returns 0 and lands the
+        # bytes, a bad fd returns a positive errno (not a crash/exit), and the
+        # small-max_chunk path splits and still writes the whole buffer.
+        #
+        # The test TU itself is arch-independent, but it links libbwa.a, so this
+        # invocation must carry the row's arch/CXX/USE_MIMALLOC exactly as the
+        # main build did -- otherwise the build-flags stamp (which keys on the
+        # arch flags and CPPFLAGS' -DUSE_MIMALLOC) differs from the main build's,
+        # rebuilding libbwa.a at the default SSE4.1/mimalloc flags. That in turn
+        # marks the already-linked doctest unit binary stale, so a later bare
+        # `make` in test/run_unit_tests.sh relinks it without $(HTSLIB_static_LIBS)
+        # and fails on htslib's unresolved libdeflate_* symbols.
+        env:
+          MATRIX_ARCH_FLAG: ${{ matrix.arch_flag }}
+          MATRIX_BASELINE_ARCH: ${{ matrix.baseline_arch || 'avx2' }}
+          MATRIX_USE_MIMALLOC: ${{ matrix.use_mimalloc }}
+        run: |
+          if [ "$MATRIX_ARCH_FLAG" = "" ]; then
+            make -j"$(nproc 2>/dev/null || sysctl -n hw.ncpu)" pwrite_all_status_test \
+              arch="$MATRIX_BASELINE_ARCH" \
+              CXX="$CXX" USE_MIMALLOC="$MATRIX_USE_MIMALLOC"
+          else
+            make -j"$(nproc 2>/dev/null || sysctl -n hw.ncpu)" pwrite_all_status_test \
+              arch="$MATRIX_ARCH_FLAG" \
+              CXX="$CXX" USE_MIMALLOC="$MATRIX_USE_MIMALLOC"
+          fi
+          ./pwrite_all_status_test
+
+      - name: Run integration tests
+        if: matrix.run_integration == true
+        env:
+          BWA_MEM3_TEST_MATRIX_ROW: ${{ matrix.name }}
+          JOB_INDEX: ${{ strategy.job-index }}
+        run: |
+          ./test/bwa_mem3_tests_integration \
+            --reporters=junit \
+            --out="integration-results-${JOB_INDEX}.xml"
+
+      - name: Upload integration-test results
+        if: always() && matrix.run_integration == true
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: integration-results-${{ matrix.artifact_slug }}
+          path: integration-results-*.xml
+
+      - name: Verify mimalloc is linked (when enabled)
+        if: matrix.use_mimalloc == '1'
+        run: test/mimalloc_loaded_test.sh ./bwa-mem3
+
+      - name: Verify mimalloc is NOT linked (when disabled)
+        if: matrix.use_mimalloc == '0'
+        run: |
+          if test/mimalloc_loaded_test.sh ./bwa-mem3; then
+            echo "FAIL: USE_MIMALLOC=0 build should NOT report mimalloc" >&2
+            exit 1
+          fi
+          echo "PASS: no-mimalloc build correctly omits mimalloc"
+
+      - name: Stage chr22 fixture (reference, bwa index, simulated reads)
+        # Pinned chr22 + .fai, bwa's index, and ~50k simulated PE pairs under
+        # /tmp/chr22 and /tmp/chr22-sim; shared with the rebuild-variants job.
+        uses: ./.github/actions/chr22-fixture
+
+      - name: Build chr22 FMI index
+        # bwa-mem3 index is rebuilt every run because its sidecar layout is
+        # coupled to the bwa-mem3 binary, which changes per commit.
+        run: |
+          cd /tmp/chr22
+          "$GITHUB_WORKSPACE/bwa-mem3" index chr22.fa
+          ls chr22.fa.*
+
+      - name: Compare chr22 bwa vs bwa-mem3 (parity)
+        run: |
+          BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
+          CHR22_FA=/tmp/chr22/chr22.fa \
+          BWA_CHR22_FA=/tmp/chr22/bwa_chr22.fa \
+          CHR22_SIM_DIR=/tmp/chr22-sim \
+          bash test/regression/chr22_parity.sh
+
+      - name: Long-read PE 8-bit/16-bit parity (chr22, 400bp)
+        if: matrix.canonical == true
+        # Exercises the recovered >=128bp 8-bit banded-SW path end-to-end: the
+        # script self-simulates 400bp PE reads and diffs `bwa-mem3 mem` with the
+        # 8-bit path enabled (default) vs BWAMEM3_DISABLE_BSW8=1 (forced 16-bit).
+        # The two must be byte-identical -- guards the unsigned [0,255] recurrence
+        # + routing gate against regression. Self-contained A/B (one binary).
+        run: |
+          BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
+          CHR22_FA=/tmp/chr22/chr22.fa \
+          CHR22_SIM_DIR=/tmp/chr22-sim-longread \
+          PIXI_MANIFEST="$GITHUB_WORKSPACE/test/holodeck/pixi.toml" \
+          bash test/regression/longread_pe_parity.sh
+
+      - name: SIMD tier parity (avx2 vs avx512bw, chr22)
+        if: matrix.canonical == true
+        # One binary must emit byte-identical SAM whichever usable kernel tier it
+        # dispatches. Scope is avx2/avx512bw: there is no batched kswv kernel
+        # below AVX2 and forcing those tiers aborts the aligner (see the script
+        # header). Cross-build parity is a different property, already covered by
+        # chr22_parity.sh running on the avx2 and arm64 build jobs.
+        #
+        # On a runner without AVX-512BW there is only one sweepable tier and the
+        # script reports SKIP:, not PASS: — so this step is a no-op there rather
+        # than a false green. It still earns its place: the script had rotted
+        # unrun to the point of aborting on its first tier, and this keeps that
+        # from recurring silently.
+        run: |
+          BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
+          PARITY_FA=/tmp/chr22/chr22.fa \
+          PARITY_R1=/tmp/chr22-sim/reads.r1.fastq.gz \
+          PARITY_R2=/tmp/chr22-sim/reads.r2.fastq.gz \
+          bash test/regression/all_tiers_parity.sh
+
+      - name: Rescue identity under each forced x86 tier (generated PE fixture)
+        if: matrix.canonical == true
+        # The kswv rescue kernels differ per tier, so the 11-op cell (and the
+        # rest of the rescue shortcuts) is checked end to end on each tier this
+        # host has: the reference and default legs under BWAMEM3_FORCE_TIER must
+        # equal the unforced reference. On a runner without AVX-512BW the script
+        # reports that tier SKIP:. Seconds of work: a 60 kb generated fixture.
+        run: |
+          BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
+          RESCUE_TIERS="avx2 avx512bw" \
+          bash test/regression/rescue_prune_identity.sh
+
+      - name: Run unit-test harness
+        # The standalone FM-index parity tests in the harness gate the arm64
+        # vector occurrence path; on x86 rows that code is compiled out, so
+        # the harness must also run on the arm64 rows to test it.
+        if: matrix.canonical == true || matrix.os == 'ubuntu-24.04-arm' || matrix.os == 'macos-latest'
+        env:
+          MATRIX_ARCH_FLAG: ${{ matrix.arch_flag }}
+          MATRIX_BASELINE_ARCH: ${{ matrix.baseline_arch || 'avx2' }}
+          MATRIX_USE_MIMALLOC: ${{ matrix.use_mimalloc }}
+        run: |
+          # The row's flags for the script's top-level make, so its libbwa.a
+          # links keep .build-flags (and so libbwa.a) at the row's build.
+          if [ "$MATRIX_ARCH_FLAG" = "" ]; then arch="$MATRIX_BASELINE_ARCH"; else arch="$MATRIX_ARCH_FLAG"; fi
+          MAKE_ARGS="arch=$arch CXX=$CXX USE_MIMALLOC=$MATRIX_USE_MIMALLOC" bash test/run_unit_tests.sh
+
+      # The unit binary above is built at the row's floor (AVX2), so the
+      # AVX-512BW kswv bodies (among them the signed-domain u8 FScan body that
+      # BWA3_RESCUE_USQADD selects) run in no unit test there. Where the runner
+      # has AVX-512BW, build the unit binary at that tier in a copy of the tree
+      # (its objects must not replace the AVX2 ones the later steps use) and run
+      # the kswv suite; elsewhere report SKIP.
+      - name: kswv unit tests at the AVX-512BW tier (where the runner has it)
+        if: matrix.canonical == true
+        env:
+          MATRIX_USE_MIMALLOC: ${{ matrix.use_mimalloc }}
+        run: |
+          if ! grep -qw avx512bw /proc/cpuinfo; then
+            echo "SKIP: runner has no AVX-512BW; the kswv, lane-compaction and z-drop gate unit tests did not run at the avx512bw tier"
+            exit 0
+          fi
+          rm -rf "$RUNNER_TEMP/avx512bw"
+          # No build outputs: objects, archives, the binary, and the CMake build trees of the
+          # bundled libraries, whose caches pin the source directory they were configured in.
+          rsync -a --exclude .git --exclude '*.o' --exclude '*.a' --exclude 'bwa-mem3*' --exclude '/ext/*/build/' \
+            ./ "$RUNNER_TEMP/avx512bw/"
+          make -C "$RUNNER_TEMP/avx512bw" -j"$(nproc)" test-binaries arch=avx512bw CXX="$CXX" USE_MIMALLOC="$MATRIX_USE_MIMALLOC"
+          "$RUNNER_TEMP/avx512bw/test/bwa_mem3_tests_unit" -ts=unit/kswv
+          # Same reasoning for the lane-compaction equivalence tests: the AVX2
+          # driver runs on every x86 runner, but the AVX-512BW one only where the
+          # runner has that tier. Here it does, so require it by name:
+          # BWA_REQUIRE_COMPACTION_TIER=avx512bw turns a missing avx512bw tier
+          # into a hard failure, so these cannot pass with the AVX-512BW driver
+          # unexercised.
+          BWA_REQUIRE_COMPACTION_TIER=avx512bw \
+            "$RUNNER_TEMP/avx512bw/test/bwa_mem3_tests_unit" -tc='lane compaction*'
+          # The AVX-512BW 8-bit kernel's epilogue skip (and its compaction
+          # driver's) must step aside for gap extends whose z-drop drift wraps.
+          "$RUNNER_TEMP/avx512bw/test/bwa_mem3_tests_unit" -tc='8-bit extension z-drop gates*'
+
+      - name: Makefile header-dependency check
+        # Runs after the build because it inspects an already-built tree; on an
+        # unbuilt one it would drag in the htslib configure first.
+        #
+        # MAKE_ARGS must carry the same flags this row built with, matching the
+        # `Build bwa-mem3` step above: the wiring probe recompiles one object, and
+        # recompiling it at different flags than libbwa.a was built with is the
+        # hazard this check exists to catch. The empty-arch_flag branch is
+        # unreachable while `canonical` sits on an avx2 row — it is kept so the
+        # step keeps working if canonical ever moves to an ARM or single-binary
+        # row, where an empty `arch=` would select a different build path.
+        if: matrix.canonical == true
+        env:
+          MATRIX_ARCH_FLAG: ${{ matrix.arch_flag }}
+          MATRIX_BASELINE_ARCH: ${{ matrix.baseline_arch || 'avx2' }}
+          MATRIX_USE_MIMALLOC: ${{ matrix.use_mimalloc }}
+        run: |
+          if [ "$MATRIX_ARCH_FLAG" = "" ]; then
+            MAKE_ARGS="BASELINE_ARCH=$MATRIX_BASELINE_ARCH CXX=$CXX USE_MIMALLOC=$MATRIX_USE_MIMALLOC" \
+              bash test/regression/make_header_deps.sh
+          else
+            MAKE_ARGS="arch=$MATRIX_ARCH_FLAG CXX=$CXX USE_MIMALLOC=$MATRIX_USE_MIMALLOC" \
+              bash test/regression/make_header_deps.sh
+          fi
+
+      - name: Makefile default-goal check
+        # Also post-build, for the same reason as the step above. No arch= here:
+        # the script sets it per case, since the goal is what it is checking.
+        if: matrix.canonical == true
+        env:
+          MATRIX_USE_MIMALLOC: ${{ matrix.use_mimalloc }}
+        run: |
+          MAKE_ARGS="CXX=$CXX USE_MIMALLOC=$MATRIX_USE_MIMALLOC" \
+            bash test/regression/make_default_goal.sh
+
+      - name: Makefile reader C TUs build at -O3
+        # Parse-time check (make -n -B on one reader object), so it needs no
+        # built tree. Pins the reader's -O level: default -O3 with -g, not
+        # lowered by an environment CFLAGS, -O1 under ASAN, and EXTRA_CFLAGS last.
+        if: matrix.canonical == true
+        env:
+          MATRIX_ARCH_FLAG: ${{ matrix.arch_flag }}
+          MATRIX_USE_MIMALLOC: ${{ matrix.use_mimalloc }}
+        run: |
+          MAKE_ARGS="arch=$MATRIX_ARCH_FLAG CXX=$CXX USE_MIMALLOC=$MATRIX_USE_MIMALLOC" \
+            bash test/regression/make_c_opt_level.sh
+
+      - name: Makefile compiler floor exempts clean goals
+        # Parse-time behaviour, so it needs no built tree, but the canonical row
+        # is where the other Makefile-behaviour checks live. Self-contained: the
+        # script stubs a below-floor compiler and drives `make -n`, so it takes
+        # no MAKE_ARGS and compiles nothing.
+        if: matrix.canonical == true
+        run: bash test/regression/make_clean_no_compiler_floor.sh
+
+      - name: Makefile LTO mode resolution
+        # Parse-time behaviour, like the step above: drives `make -s
+        # print-BWA_LTO_MODE`, which compiles nothing. Stubs stand in for gcc and
+        # for a clang without lld; this row's real clang-19 + lld-19 must resolve
+        # the default to full LTO (EXPECT_LTO).
+        if: matrix.canonical == true
+        env:
+          EXPECT_LTO: full
+        run: bash test/regression/make_lto_mode.sh
+
+      - name: test/Makefile relink-on-library-change check
+        # Post-build: dry-runs test/Makefile against the standalone binaries
+        # run_unit_tests.sh built above. Compiles and links nothing, so it
+        # takes no MAKE_ARGS.
+        if: matrix.canonical == true
+        run: bash test/regression/make_test_relink.sh
+
+      - name: Makefile htscodecs-fragment guard check
+        # Post-build: needs the configured htslib checkout. Overwrites the
+        # bundled fragment the way a stray `make -B` does, asserts the guard
+        # fires with its restore hint, and puts the fragment back.
+        if: matrix.canonical == true
+        env:
+          MATRIX_USE_MIMALLOC: ${{ matrix.use_mimalloc }}
+        run: |
+          MAKE_ARGS="CXX=$CXX USE_MIMALLOC=$MATRIX_USE_MIMALLOC" \
+            bash test/regression/make_htscodecs_guard.sh
+
+      - name: --bam=6 roundtrip smoke (chr22)
+        if: matrix.canonical == true
+        run: |
+          BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
+          CHR22_FA=/tmp/chr22/chr22.fa \
+          CHR22_SIM_DIR=/tmp/chr22-sim \
+          bash test/regression/bam_roundtrip.sh
+
+      - name: --bam-threads byte-identity (chr22, serial vs threaded BGZF)
+        if: matrix.canonical == true
+        run: |
+          BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
+          CHR22_FA=/tmp/chr22/chr22.fa \
+          CHR22_SIM_DIR=/tmp/chr22-sim \
+          bash test/regression/bam_threads_byte_identity.sh
+
+      - name: Thread-determinism smoke (chr22, -t 1 vs -t 4)
+        if: matrix.canonical == true
+        run: |
+          BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
+          CHR22_FA=/tmp/chr22/chr22.fa \
+          CHR22_SIM_DIR=/tmp/chr22-sim \
+          bash test/regression/thread_determinism.sh
+
+      - name: bwtseed lockstep driver identity (chr22, default vs BWA3_BWTSEED_LOCKSTEP=0)
+        if: matrix.canonical == true
+        run: |
+          BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
+          CHR22_FA=/tmp/chr22/chr22.fa \
+          CHR22_SIM_DIR=/tmp/chr22-sim \
+          bash test/regression/bwtseed_lockstep_driver_identity.sh
+
+      # Every row, not just the canonical one: the post-rescue dedup shortcuts
+      # run on every tier, and pruning and banding run wherever the build has
+      # the SIMD filter -- NEON on the ARM64 rows, the avx2 floor on every x86
+      # row -- so each row checks its own build's filter, band kernel and kswv
+      # tier, and fails if the pruning legs went vacuous.
+      - name: Exact rescue pruning == full-window rescue (generated PE fixture)
+        run: |
+          BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
+          bash test/regression/rescue_prune_identity.sh
+
+      # The SIMD rescue-pruning filter against the scalar one on generated jobs:
+      # decisions, the per-diagonal view band planning reads, the component
+      # list and the repeat memo -- the NEON filter on the ARM64 rows, the x86
+      # port on the x86 rows. On every row: the arch= passed is the one the main
+      # build used (the row's arch_flag, or the single-binary row's
+      # BASELINE_ARCH, as in the pwrite_all_status step), so the build-flags
+      # stamp and the libbwa.a later steps test are unchanged. On x86 the port is
+      # also compiled at AVX-512BW, header-only and outside the Makefile so
+      # nothing already built changes, and run where the runner has AVX-512BW
+      # (reported SKIP: elsewhere). About 6 s for 100000 jobs on an Apple
+      # M-series core; real-data dumps are manual. The negative control runs
+      # first: it shifts one scalar field on one job, and the check must report
+      # it as a MISMATCH and exit 1, so a comparison that stopped biting fails
+      # here.
+      - name: SIMD rescue filter == scalar filter (rescue_prune_eq, generated jobs)
+        env:
+          MATRIX_ARCH_FLAG: ${{ matrix.arch_flag }}
+          MATRIX_BASELINE_ARCH: ${{ matrix.baseline_arch || 'avx2' }}
+          MATRIX_USE_MIMALLOC: ${{ matrix.use_mimalloc }}
+        run: |
+          if [ "$MATRIX_ARCH_FLAG" = "" ]; then arch="$MATRIX_BASELINE_ARCH"; else arch="$MATRIX_ARCH_FLAG"; fi
+          make -j"$(nproc 2>/dev/null || sysctl -n hw.ncpu)" rescue-prune-eq \
+            arch="$arch" CXX="$CXX" USE_MIMALLOC="$MATRIX_USE_MIMALLOC"
+          if RPE_NEGATIVE_CONTROL=1 ./rescue_prune_eq fuzz 2000 1 > rpe_nc.log 2>&1; then
+            cat rpe_nc.log; echo "::error::negative control exited 0: the check missed an injected disagreement"; exit 1
+          fi
+          grep -q 'MISMATCHES=[1-9]' rpe_nc.log || { cat rpe_nc.log; echo "::error::negative control failed without reporting a MISMATCH"; exit 1; }
+          ./rescue_prune_eq fuzz 100000 1
+          if [ "$RUNNER_ARCH" = "X64" ]; then
+            # $CXX unquoted, as the compiler word(s) were before: a wrapped
+            # compiler such as "ccache clang++-19" must still split.
+            # shellcheck disable=SC2086
+            $CXX -O3 -std=gnu++14 -mavx512f -mavx512bw -Isrc \
+              test/rescue_prune_eq.cpp -o rescue_prune_eq_avx512bw
+            if grep -qw avx512bw /proc/cpuinfo; then
+              ./rescue_prune_eq_avx512bw fuzz 100000 2
+            else
+              echo "SKIP: runner has no AVX-512BW; the avx512bw build of rescue_prune_eq compiled but did not run"
+            fi
+          fi
+
+      # The banded rescue kernel is NEON on aarch64 and AVX2 on x86, so the
+      # harness runs on every row, built at the main build's arch= (see the
+      # step above): every generated job class through the production pipeline,
+      # every B2 parent banded (the cost gate opened), each field checked against kswv
+      # on the full window. The second run uses a threshold other than the
+      # default (the SIMD filters take it at run time); the third opens the
+      # hit gate, the only way a window reaches the component cap (at the
+      # default gate its hits send it to the full window first). Runs 4-6
+      # cover what the defaults hide and rescue_band.cpp claims gives the same
+      # outputs: the per-lane band shift off, the band kernel's one-row fused
+      # cell (BWA3_RESCUE_BAND_KERNEL=1) and the original cell
+      # (BWA3_RESCUE_FSCAN=0, which also turns the fused kswv cell off). Runs
+      # 7-10 take other scorings (RB_SCORING): a fresh random one per batch,
+      # refused ones included (degenerate sets and gap sums past kswv's byte,
+      # which must be refused), and one whose deletion and insertion
+      # open-plus-extend sums differ (-O 6,8 -E 1, so the kernels' general,
+      # non-Sym form) under each band kernel; run 11 draws --meth matrices
+      # (RB_METH) at the default costs. Runs 12-16 cover the --meth band
+      # kernels where production reaches them: the default collapsed scoring
+      # (b = 2a, which --meth bands on aarch64 because pruning refuses it), the
+      # non-Sym form under each band kernel, and random costs with random
+      # matrices. Runs 17-19 (RB_16BIT) send every job through kswv's 16-bit
+      # kernels, pruned but never banded as in production, with mates up to
+      # 1024 bp: at the default scoring, and with the hit gate opened (x86's
+      # default gate of 400 sends most mates over 250 bp to the full window) at a
+      # random scoring per batch and at random --meth matrices. Runs 20-21
+      # (RB_METH_REL=expand) filter the genomic and neutral --meth batches under
+      # the exact relation (TAPS, where production bands pass 0 on top of
+      # pruning), with TAPS-like low conversion rates: at random matrices, and
+      # on the 16-bit kernels. Runs 22-26 (RB_KMAX) let the filter count K-mers
+      # longer than 5 where the scoring admits them (production's
+      # BWA3_RESCUE_PRUNE_KMAX): a random K cap and scoring per batch (every
+      # third batch drawn to admit K > 5), -B 6 at K = 7, -x intractg at K = 8
+      # and -B 8 at a cap of 6, banded, and the 16-bit kernels at a random
+      # scoring; each fails if no batch filtered with K > 5. Runs 27-29 take
+      # K > 5 under --meth (RB_METH with RB_KMAX): -B 6 at K = 7 on converted
+      # copies and under the relation (RB_METH_REL=expand), banded, and a random
+      # K cap and scoring per batch under the relation on the 16-bit kernels;
+      # each fails if no --meth job was narrowed at K > 5 (under the relation,
+      # with a relation view checked against the scalar filter at K > 5). Run 30
+      # groups pass-1 lanes by width class, as pass 0 does
+      # (BWA3_RESCUE_BAND_P1_EXACT=0), instead of by exact width. The
+      # trailing argument is the job generator's seed. Run 1 is 100000 jobs,
+      # runs 2-11 30000, runs 12-16 10000, run 17 30000, runs 18-29 10000 and
+      # run 30 30000.
+      # On x86 the kswv reference runs at the runner's tier,
+      # which the harness prints ("kswv tier:"). Longer runs and real dumps are
+      # manual. As above, a negative control (one banded job's te shifted) must
+      # fail first, and a 16-bit one (one narrowed job's te shifted) too.
+      - name: Banded rescue == kswv (rescue_band_harness, generated jobs)
+        env:
+          MATRIX_ARCH_FLAG: ${{ matrix.arch_flag }}
+          MATRIX_BASELINE_ARCH: ${{ matrix.baseline_arch || 'avx2' }}
+          MATRIX_USE_MIMALLOC: ${{ matrix.use_mimalloc }}
+        run: |
+          if [ "$MATRIX_ARCH_FLAG" = "" ]; then arch="$MATRIX_BASELINE_ARCH"; else arch="$MATRIX_ARCH_FLAG"; fi
+          make -j"$(nproc 2>/dev/null || sysctl -n hw.ncpu)" rescue-band-harness \
+            arch="$arch" CXX="$CXX" USE_MIMALLOC="$MATRIX_USE_MIMALLOC"
+          if BWA3_RESCUE_BAND_COST=100000000 RB_NEGATIVE_CONTROL=1 ./rescue_band_harness eq 3000 1 > rb_nc.log 2>&1; then
+            cat rb_nc.log; echo "::error::negative control exited 0: the check missed an injected disagreement"; exit 1
+          fi
+          grep -q 'MISMATCHES=[1-9]' rb_nc.log || { cat rb_nc.log; echo "::error::negative control failed without reporting a MISMATCH"; exit 1; }
+          if RB_16BIT=1 RB_NEGATIVE_CONTROL=1 ./rescue_band_harness eq 3000 1 > rb_nc16.log 2>&1; then
+            cat rb_nc16.log; echo "::error::16-bit negative control exited 0: the check missed an injected disagreement"; exit 1
+          fi
+          grep -q 'MISMATCHES=[1-9]' rb_nc16.log || { cat rb_nc16.log; echo "::error::16-bit negative control failed without reporting a MISMATCH"; exit 1; }
+          # The pass-1 grouping knob leaves every output unchanged, so the eq runs cannot tell
+          # whether run_jobs honours it. The grouping counters can: chunking jobs sorted by exact
+          # width minimises the sum of the groups' widths, so on the same jobs pass 1 must widen its
+          # lanes by strictly fewer diagonals with the knob on (the default) than with
+          # BWA3_RESCUE_BAND_P1_EXACT=0, and pass 0, which the knob must not touch, must compute the
+          # same cells either way.
+          grouping() { # <log> <env...>
+            local log=$1; shift
+            if ! BWA3_RESCUE_PRUNE_STATS=1 BWA3_RESCUE_BAND_COST=100000000 "$@" ./rescue_band_harness eq 3000 31 > "$log" 2>&1; then
+              cat "$log"; echo "::error::rescue_band_harness failed in the pass-1 grouping check ($*)"; exit 1
+            fi
+          }
+          counters() { sed -n 's/.*pass1 grouping: .*width_pad=\([0-9]*\) pass0_cells_padded=\([0-9]*\).*/\1 \2/p' "$1"; }
+          grouping rb_grp_exact.log env
+          grouping rb_grp_class.log env BWA3_RESCUE_BAND_P1_EXACT=0
+          read -r wp_exact p0_exact <<< "$(counters rb_grp_exact.log)"
+          read -r wp_class p0_class <<< "$(counters rb_grp_class.log)"
+          echo "pass-1 lane widening: exact width $wp_exact, width class $wp_class; pass-0 cells: $p0_exact, $p0_class"
+          [ -n "$wp_exact" ] && [ -n "$wp_class" ] && [ "$wp_exact" -lt "$wp_class" ] \
+            || { echo "::error::pass-1 exact-width grouping did not reduce lane widening ($wp_exact vs $wp_class)"; exit 1; }
+          [ -n "$p0_exact" ] && [ "$p0_exact" -gt 0 ] && [ "$p0_exact" = "$p0_class" ] \
+            || { echo "::error::BWA3_RESCUE_BAND_P1_EXACT changed pass 0's grouping ($p0_exact vs $p0_class cells)"; exit 1; }
+          # The runs are independent and single-threaded, so they run side by
+          # side, one per core (largest first). Each run's seed is its last
+          # argument and names its log and exit-code files, so seeds must be
+          # unique (checked below). xargs's own status is not used: every run
+          # records its exit code and prints a line as it finishes, and the
+          # report below fails the step for any non-zero or missing one.
+          cat > rb_runs.txt <<'EOF'
+          BWA3_RESCUE_BAND_COST=100000000 RB_SCALAR_STRIDE=7 ./rescue_band_harness eq 100000 1
+          BWA3_RESCUE_BAND_COST=100000000 RB_MINSC=30 ./rescue_band_harness eq 30000 2
+          BWA3_RESCUE_BAND_COST=100000000 BWA3_RESCUE_PRUNE_MAX_HITS=100000 ./rescue_band_harness eq 30000 3
+          BWA3_RESCUE_BAND_COST=100000000 BWA3_RESCUE_BAND_SHIFT=0 ./rescue_band_harness eq 30000 4
+          BWA3_RESCUE_BAND_COST=100000000 BWA3_RESCUE_BAND_P1_EXACT=0 ./rescue_band_harness eq 30000 30
+          BWA3_RESCUE_BAND_COST=100000000 BWA3_RESCUE_BAND_KERNEL=1 ./rescue_band_harness eq 30000 5
+          BWA3_RESCUE_BAND_COST=100000000 BWA3_RESCUE_FSCAN=0 ./rescue_band_harness eq 30000 6
+          BWA3_RESCUE_BAND_COST=100000000 RB_SCORING=random ./rescue_band_harness eq 30000 7
+          BWA3_RESCUE_BAND_COST=100000000 RB_SCORING=1,4,6,1,8,1 ./rescue_band_harness eq 30000 8
+          BWA3_RESCUE_BAND_COST=100000000 RB_SCORING=1,4,6,1,8,1 BWA3_RESCUE_BAND_KERNEL=1 ./rescue_band_harness eq 30000 9
+          BWA3_RESCUE_BAND_COST=100000000 RB_SCORING=1,4,6,1,8,1 BWA3_RESCUE_FSCAN=0 ./rescue_band_harness eq 30000 10
+          BWA3_RESCUE_BAND_COST=100000000 RB_METH=random ./rescue_band_harness eq 30000 11
+          BWA3_RESCUE_BAND_COST=100000000 RB_METH=collapsed RB_SCORING=1,2,6,1,6,1 ./rescue_band_harness eq 10000 12
+          BWA3_RESCUE_BAND_COST=100000000 RB_METH=random RB_SCORING=1,4,6,1,8,1 ./rescue_band_harness eq 10000 13
+          BWA3_RESCUE_BAND_COST=100000000 RB_METH=random RB_SCORING=1,4,6,1,8,1 BWA3_RESCUE_BAND_KERNEL=1 ./rescue_band_harness eq 10000 14
+          BWA3_RESCUE_BAND_COST=100000000 RB_METH=random RB_SCORING=1,4,6,1,8,1 BWA3_RESCUE_FSCAN=0 ./rescue_band_harness eq 10000 15
+          BWA3_RESCUE_BAND_COST=100000000 RB_METH=random RB_SCORING=random ./rescue_band_harness eq 10000 16
+          RB_16BIT=1 ./rescue_band_harness eq 30000 17
+          RB_16BIT=1 BWA3_RESCUE_PRUNE_MAX_HITS=100000 RB_SCORING=random ./rescue_band_harness eq 10000 18
+          RB_16BIT=1 BWA3_RESCUE_PRUNE_MAX_HITS=100000 RB_METH=random ./rescue_band_harness eq 10000 19
+          BWA3_RESCUE_BAND_COST=100000000 RB_METH=random RB_METH_REL=expand ./rescue_band_harness eq 10000 20
+          RB_16BIT=1 BWA3_RESCUE_PRUNE_MAX_HITS=100000 RB_METH=random RB_METH_REL=expand ./rescue_band_harness eq 10000 21
+          BWA3_RESCUE_BAND_COST=100000000 RB_KMAX=0 RB_SCORING=random ./rescue_band_harness eq 10000 22
+          BWA3_RESCUE_BAND_COST=100000000 RB_KMAX=8 RB_SCORING=1,6,6,1,6,1 ./rescue_band_harness eq 10000 23
+          RB_16BIT=1 BWA3_RESCUE_PRUNE_MAX_HITS=100000 RB_KMAX=0 RB_SCORING=random ./rescue_band_harness eq 10000 24
+          BWA3_RESCUE_BAND_COST=100000000 RB_KMAX=8 RB_SCORING=1,9,16,1,16,1 ./rescue_band_harness eq 10000 25
+          BWA3_RESCUE_BAND_COST=100000000 RB_KMAX=6 RB_SCORING=1,8,6,1,6,1 ./rescue_band_harness eq 10000 26
+          BWA3_RESCUE_BAND_COST=100000000 RB_METH=random RB_KMAX=8 RB_SCORING=1,6,6,1,6,1 ./rescue_band_harness eq 10000 27
+          BWA3_RESCUE_BAND_COST=100000000 RB_METH=random RB_METH_REL=expand RB_KMAX=8 RB_SCORING=1,6,6,1,6,1 ./rescue_band_harness eq 10000 28
+          RB_16BIT=1 BWA3_RESCUE_PRUNE_MAX_HITS=100000 RB_METH=random RB_METH_REL=expand RB_KMAX=0 RB_SCORING=random ./rescue_band_harness eq 10000 29
+          EOF
+          dups="$(sed 's/.* //' rb_runs.txt | sort | uniq -d)"
+          [ -z "$dups" ] || { echo "::error::duplicate rescue_band_harness seeds: $dups"; exit 1; }
+          rm -f rb_run_*.log rb_run_*.rc
+          # shellcheck disable=SC2016 # the inner script expands in the child sh
+          xargs -P "$(nproc 2>/dev/null || sysctl -n hw.ncpu)" -L 1 sh -c \
+            'for seed; do :; done; env "$@" > "rb_run_$seed.log" 2>&1; rc=$?; echo $rc > "rb_run_$seed.rc"; echo "run $seed finished (exit $rc)"' sh \
+            < rb_runs.txt || true
+          status=0
+          while read -r line; do
+            seed="${line##* }"
+            rc="$(cat "rb_run_$seed.rc" 2>/dev/null || echo missing)"
+            if [ "$rc" = 0 ]; then
+              echo "::group::run $seed (exit 0): $line"
+              cat "rb_run_$seed.log"
+              echo "::endgroup::"
+            else
+              [ ! -f "rb_run_$seed.log" ] || cat "rb_run_$seed.log"
+              echo "::error::rescue_band_harness run $seed failed (exit $rc): $line"
+              status=1
+            fi
+          done < rb_runs.txt
+          exit "$status"
+
+      # The NEON banded kernels against each other below the end results: the two-row kernel
+      # (rb_dp_wave2, the default) and the one-row fused kernel (rb_dp_core<true>) must agree on
+      # every row maximum, gmax, te and query end, over random band geometries in all three
+      # scoring forms. On x86 the binary reports SKIP (an error on an arm64 runner). As above,
+      # negative controls (kernel 2's te, then its query end, shifted in one lane) must fail first.
+      - name: Banded rescue kernels agree (rescue_band_kernel_eq)
+        env:
+          MATRIX_ARCH_FLAG: ${{ matrix.arch_flag }}
+          MATRIX_BASELINE_ARCH: ${{ matrix.baseline_arch || 'avx2' }}
+          MATRIX_USE_MIMALLOC: ${{ matrix.use_mimalloc }}
+        run: |
+          if [ "$MATRIX_ARCH_FLAG" = "" ]; then arch="$MATRIX_BASELINE_ARCH"; else arch="$MATRIX_ARCH_FLAG"; fi
+          make -j"$(nproc 2>/dev/null || sysctl -n hw.ncpu)" rescue-band-kernel-eq \
+            arch="$arch" CXX="$CXX" USE_MIMALLOC="$MATRIX_USE_MIMALLOC"
+          if RB_NEGATIVE_CONTROL=1 ./rescue_band_kernel_eq 2000 1 > rbk_nc.log 2>&1; then
+            cat rbk_nc.log
+            case "$(uname -m)" in
+              aarch64 | arm64) echo "::error::negative control exited 0 on arm64: the check skipped or missed an injected disagreement"; exit 1 ;;
+            esac
+            grep -q '^SKIP:' rbk_nc.log || { echo "::error::negative control exited 0 without SKIP: the check missed an injected disagreement"; exit 1; }
+            exit 0
+          fi
+          grep -q 'MISMATCHES=[1-9]' rbk_nc.log || { cat rbk_nc.log; echo "::error::negative control failed without reporting a MISMATCH"; exit 1; }
+          # The same for the query-end check (only reached on arm64: the step exits above on a SKIP).
+          if RB_NEGATIVE_CONTROL_QE=1 ./rescue_band_kernel_eq 2000 1 > rbk_ncqe.log 2>&1; then
+            cat rbk_ncqe.log; echo "::error::query-end negative control exited 0: the check missed an injected disagreement"; exit 1
+          fi
+          grep -q 'MISMATCHES=[1-9]' rbk_ncqe.log || { cat rbk_ncqe.log; echo "::error::query-end negative control failed without reporting a MISMATCH"; exit 1; }
+          ./rescue_band_kernel_eq 20000 1
+          ./rescue_band_kernel_eq 20000 2
+
+      - name: Flat chaining index matches the kbtree replay (chr22)
+        if: matrix.canonical == true
+        run: |
+          BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
+          CHR22_FA=/tmp/chr22/chr22.fa \
+          CHR22_SIM_DIR=/tmp/chr22-sim \
+          bash test/regression/chain_flat_replay_identity.sh
+
+      - name: Chaining scratch is per-thread, not per-read
+        if: matrix.canonical == true
+        run: |
+          BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
+          CHR22_FA=/tmp/chr22/chr22.fa \
+          bash test/regression/chain_scratch_per_thread.sh
+
+      - name: Extension staging shares a chain's reference window (homopolymer chain)
+        if: matrix.canonical == true
+        # A read from a long homopolymer chains ~500 max_occ-sampled seeds
+        # across the whole run. Copying the chain's reference window once per
+        # seed grew the extension buffers past their int32 limit within one
+        # batch of ordinary 150 bp reads, and mem aborted. Checked on the
+        # default path and under --meth; the fixture is generated inline.
+        run: |
+          BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
+          bash test/regression/repeat_chain_extension_window.sh
+
+      - name: Cohort slicing does not change output
+        if: matrix.canonical == true
+        run: |
+          BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
+          CHR22_FA=/tmp/chr22/chr22.fa \
+          CHR22_SIM_DIR=/tmp/chr22-sim \
+          bash test/regression/cohort_slice_identity.sh
+
+      - name: Cohort ramp values are validated (flag and environment alike)
+        if: matrix.canonical == true
+        # --cohort-ramp-first takes plain bases, and atoll("16M") is 16 -- a
+        # positive value, so an unvalidated parse configures a 16-BYTE first
+        # slice for a user who asked for 16 Mbases, silently. The flag must
+        # refuse it and the env spelling must report and ignore it.
+        run: |
+          BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
+          FIXTURES="$GITHUB_WORKSPACE/test/fixtures" \
+          bash test/regression/cohort_ramp_validation.sh
+
+      - name: Chunk cap stays opt-in (batching matches bwa-mem2 at every -t)
+        if: matrix.canonical == true
+        # bwa and bwa-mem2 both use an uncapped `chunk_size * n_threads` batch.
+        # A default cap re-partitions the input, which changes each batch's
+        # mem_pestat cohort and therefore the output, for every -t >= 26.
+        run: |
+          BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
+          FIXTURES="$GITHUB_WORKSPACE/test/fixtures" \
+          bash test/regression/chunk_cap_optin.sh
+
+      - name: THP check samples on Linux and never changes output
+        if: matrix.canonical == true
+        # The THP fallback check reads /proc and /sys from the write step; its
+        # unit tests use an injected reader, so this is the run of the real
+        # reads and the -v 4 debug line. Skips the sample check when the
+        # runner's THP config is out of the check's scope.
+        run: |
+          BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
+          FIXTURES="$GITHUB_WORKSPACE/test/fixtures" \
+          bash test/regression/thp_check_smoke.sh
+
+      - name: --rescue-kmer/--rescue-band reject malformed values
+        if: matrix.canonical == true
+        # Both were parsed with atoi(), which maps unparseable text to 0. For
+        # --rescue-kmer 0 means "off" and counts as explicitly set, so a typo
+        # would silently disable the largest lever in --fast; for --rescue-band
+        # the kernel's `band > 0 ? band : 50` guard turned a bad value back into
+        # the default. Neither is visible in the output.
+        run: |
+          BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
+          FIXTURES="$GITHUB_WORKSPACE/test/fixtures" \
+          bash test/regression/rescue_kmer_options.sh
+
+      - name: -t rejects malformed values and clamps out-of-range values
+        if: matrix.canonical == true
+        # -t was parsed with atoi(), which maps unparseable text to 0 and
+        # ignores trailing garbage, so a typo read as a valid-looking thread
+        # count with no diagnostic. Separately, a value above MAX_THREADS must
+        # be clamped (with a warning), not rejected -- it is oversized, not
+        # malformed.
+        run: |
+          BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
+          FIXTURES="$GITHUB_WORKSPACE/test/fixtures" \
+          bash test/regression/thread_count_validation.sh
+
+      # Its own step rather than appended to the one above, matching every other
+      # regression check in this job: bundled, a failure in the first script
+      # leaves the second unrun and the step name cannot say which one failed.
+      - name: --rescue-skip requires --rescue-kmer and composes with --fast
+        if: matrix.canonical == true
+        # --rescue-skip keys on the --rescue-kmer anchor scan, so with the scan
+        # off it would be silently inert -- a flag that changes which reads get
+        # rescued going quietly nowhere. It must hard-error instead, in either
+        # flag order, while still accepting `--fast --rescue-kmer=0` (a
+        # supported opt-out) and `--fast --rescue-skip` (opt-in, audit-named).
+        run: |
+          BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
+          FIXTURES="$GITHUB_WORKSPACE/test/fixtures" \
+          bash test/regression/rescue_skip_options.sh
+
+      - name: --supp-rep-hard-cap repetitive-seed regression
+        if: matrix.canonical == true
+        run: |
+          BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
+          SUPP_REP_FIXTURE_AWK="$GITHUB_WORKSPACE/test/fixtures/supp_rep/build_fixture.awk" \
+          SUPP_REP_PHIX_FA="$GITHUB_WORKSPACE/test/fixtures/phix.fa" \
+          bash test/regression/supp_rep_hard_cap.sh
+
+      - name: --compat byte-identical regression (phix)
+        if: matrix.canonical == true
+        run: |
+          BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
+          COMPAT_PHIX_FA="$GITHUB_WORKSPACE/test/fixtures/phix.fa" \
+          COMPAT_WORK_DIR=/tmp/compat-bytes \
+          bash test/regression/compat_byte_identical.sh
+
+      - name: byte-identity off==on==auto (extension-DP job dedup)
+        if: matrix.canonical == true
+        run: |
+          BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
+          DEDUP_PHIX_FA="$GITHUB_WORKSPACE/test/fixtures/phix.fa" \
+          DEDUP_WORK_DIR=/tmp/dedup-bytes \
+          bash test/regression/dedup_byte_identity.sh
+
+      - name: byte-identity off==on==auto (whole-read-pair memoization)
+        if: matrix.canonical == true
+        run: |
+          BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
+          DEDUP_READS_PHIX_FA="$GITHUB_WORKSPACE/test/fixtures/phix.fa" \
+          DEDUP_READS_WORK_DIR=/tmp/dedup-reads-bytes \
+          bash test/regression/dedup_reads_byte_identity.sh
+
+      - name: byte-identity off==on==auto (cross-read SA-interval dedup)
+        if: matrix.canonical == true
+        run: |
+          BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
+          KS_DEDUP_PHIX_FA="$GITHUB_WORKSPACE/test/fixtures/phix.fa" \
+          KS_DEDUP_WORK_DIR=/tmp/ks-dedup-bytes \
+          bash test/regression/ks_dedup_byte_identity.sh
+
+      - name: byte-identity default==--keep-contained-ext (contained-seed skip)
+        if: matrix.canonical == true
+        run: |
+          BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
+          SKIP_CONTAINED_PHIX_FA="$GITHUB_WORKSPACE/test/fixtures/phix.fa" \
+          SKIP_CONTAINED_WORK_DIR=/tmp/skip-contained-bytes \
+          bash test/regression/skip_contained_byte_identity.sh
+
+      - name: byte-identity --compat with and without --keep-contained-ext (contained-seed skip)
+        if: matrix.canonical == true
+        run: |
+          BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
+          COMPAT_CONTAINED_PHIX_FA="$GITHUB_WORKSPACE/test/fixtures/phix.fa" \
+          COMPAT_CONTAINED_WORK_DIR=/tmp/compat-contained-bytes \
+          bash test/regression/compat_contained_skip_identity.sh
+
+      - name: --hic alias regression (byte-identical to -5SP)
+        if: matrix.canonical == true
+        run: |
+          BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
+          HIC_PHIX_FA="$GITHUB_WORKSPACE/test/fixtures/phix.fa" \
+          HIC_WORK_DIR=/tmp/hic-alias \
+          bash test/regression/hic_alias_identical.sh
+
+      - name: band_cert byte-identical regression (--no-band-cert A/B, phix)
+        if: matrix.canonical == true
+        run: |
+          BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
+          BAND_CERT_PHIX_FA="$GITHUB_WORKSPACE/test/fixtures/phix.fa" \
+          BAND_CERT_WORK_DIR=/tmp/band-cert-bytes \
+          bash test/regression/band_cert_identity.sh
+
+      - name: chain-flt empty-array compat regression (#310)
+        if: matrix.canonical == true
+        run: |
+          BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
+          CHAIN_FLT_PHIX_FA="$GITHUB_WORKSPACE/test/fixtures/phix.fa" \
+          CHAIN_FLT_WORK_DIR=/tmp/chain-flt-empty \
+          bash test/regression/chain_flt_empty_compat.sh
+
+      - name: SA sentinel-offset compat regression (#469)
+        if: matrix.canonical == true
+        run: |
+          BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
+          SA_SENTINEL_PHIX_FA="$GITHUB_WORKSPACE/test/fixtures/phix.fa" \
+          SA_SENTINEL_WORK_DIR=/tmp/sa-sentinel-compat \
+          bash test/regression/compat_sa_sentinel.sh
+
+      - name: mimalloc purge delay regression (mem default, env override, byte-identity)
+        if: matrix.canonical == true
+        run: |
+          BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
+          PURGE_PHIX_FA="$GITHUB_WORKSPACE/test/fixtures/phix.fa" \
+          PURGE_WORK_DIR=/tmp/mimalloc-purge-delay \
+          PURGE_MIMALLOC_REQUIRED=1 \
+          bash test/regression/mimalloc_purge_delay.sh
+
+      - name: header parity regression (AH:*, --compat @HD/@SQ)
+        if: matrix.canonical == true
+        run: |
+          BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
+          HEADER_PARITY_WORK_DIR=/tmp/header-parity \
+          bash test/regression/header_parity.sh
+
+      - name: proper-pair ALT derivation regression (--proper-pair-from-emitted)
+        if: matrix.canonical == true
+        run: |
+          BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
+          PROPER_PAIR_ALT_WORK_DIR=/tmp/proper-pair-alt \
+          bash test/regression/proper_pair_alt.sh
+
+      - name: default @HD parity across output paths
+        if: matrix.canonical == true
+        run: |
+          BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
+          HD_PARITY_PHIX_FA="$GITHUB_WORKSPACE/test/fixtures/phix.fa" \
+          HD_PARITY_WORK_DIR=/tmp/hd-parity \
+          bash test/regression/default_hd_parity.sh
+
+      - name: "pa:f: SAM vs --bam parity (ALT-aware fixture)"
+        if: matrix.canonical == true
+        run: |
+          BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
+          ALT_PA_WORK_DIR=/tmp/alt-pa-parity \
+          bash test/regression/alt_pa_parity.sh
+
+      - name: "pa:f: --meth parity (ALT-aware bisulfite fixture)"
+        if: matrix.canonical == true
+        run: |
+          BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
+          METH_ALT_PA_WORK_DIR=/tmp/meth-alt-pa-parity \
+          bash test/regression/meth_alt_pa_parity.sh
+
+      - name: --meth output container follows --bam
+        if: matrix.canonical == true
+        run: |
+          BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
+          METH_SAM_PHIX_FA="$GITHUB_WORKSPACE/test/fixtures/phix.fa" \
+          METH_SAM_WORK_DIR=/tmp/meth-sam-output \
+          bash test/regression/meth_sam_output.sh
+
+      - name: SE alignment smoke (chr22)
+        if: matrix.canonical == true
+        run: |
+          "$GITHUB_WORKSPACE/bwa-mem3" mem -t 4 /tmp/chr22/chr22.fa \
+            /tmp/chr22-sim/reads.r1.fastq.gz > /tmp/chr22-sim/se.sam 2>/dev/null
+          records=$(grep -cv '^@' /tmp/chr22-sim/se.sam)
+          [ "$records" -gt 0 ] || { echo "FAIL: SE alignment produced zero records"; exit 1; }
+          grep -q '^@PG.*bwa-mem3' /tmp/chr22-sim/se.sam || { echo "FAIL: SE missing @PG"; exit 1; }
+          echo "PASS: SE smoke ($records records)"
+
+      - name: Interleaved alignment smoke (chr22)
+        if: matrix.canonical == true
+        run: |
+          # Interleave R1 and R2 into a single FASTQ at FASTQ-record (4-line)
+          # granularity. The naive `paste R1 R2 | tr '\t' '\n'` interleaves at
+          # line granularity, which produces a malformed FASTQ. Collapse each
+          # input to one tab-separated row per record first (`paste - - - -`),
+          # then interleave whole records, then re-expand tabs to newlines.
+          paste -d '\n' \
+            <(zcat /tmp/chr22-sim/reads.r1.fastq.gz | paste - - - -) \
+            <(zcat /tmp/chr22-sim/reads.r2.fastq.gz | paste - - - -) \
+            | tr '\t' '\n' > /tmp/chr22-sim/interleaved.fq
+          "$GITHUB_WORKSPACE/bwa-mem3" mem -p -t 4 /tmp/chr22/chr22.fa \
+            /tmp/chr22-sim/interleaved.fq > /tmp/chr22-sim/p.sam 2>/dev/null
+          records=$(grep -cv '^@' /tmp/chr22-sim/p.sam)
+          [ "$records" -gt 0 ] || { echo "FAIL: interleaved alignment produced zero records"; exit 1; }
+          # ~50,000 simulated PE pairs × 2 reads = ~100,000 input reads, so a
+          # properly interleaved input must produce at least one SAM line per
+          # read (primary alignment, mapped or unmapped). Tolerate >= because
+          # secondary/supplementary alignments add extra lines. Without this
+          # floor the previous `paste | tr` (line-interleaved, malformed FASTQ)
+          # silently passed at ~50k records — half the reads, parser-tolerated.
+          [ "$records" -ge 100000 ] || { echo "FAIL: expected >=100000 records, got $records"; exit 1; }
+          echo "PASS: interleaved smoke ($records records)"
+
+      - name: Install bwa-meth pixi env
+        if: matrix.canonical == true
+        # The holodeck setup-pixi step already installed the pixi binary
+        # to /home/runner/.pixi/bin and added it to PATH. Calling
+        # setup-pixi a second time would collide on the binary download
+        # ("Destination file path /home/runner/.pixi/bin/pixi already
+        # exists"). Resolve the bwa-meth project's deps directly using
+        # the already-installed pixi instead.
+        run: |
+          pixi install --manifest-path test/meth/pyproject.toml
+
+      - name: Checkout bwa-meth oracle
+        if: matrix.canonical == true
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          # Most important of the four: this is a THIRD-PARTY tree, and the
+          # steps below copy fixtures out of it and run test/regression scripts
+          # against it. Persisting this repository's token inside a foreign
+          # checkout's .git/config has no use here at all.
+          persist-credentials: false
+          repository: brentp/bwa-meth
+          path: bwa-meth-oracle
+
+      - name: Copy bwa-meth fixtures into test/meth/
+        if: matrix.canonical == true
+        run: |
+          cp bwa-meth-oracle/example/ref.fa test/meth/
+          cp bwa-meth-oracle/example/t_R1.fastq.gz test/meth/
+          cp bwa-meth-oracle/example/t_R2.fastq.gz test/meth/
+          ls -la test/meth/
+
+      # No BWAMETH_DIR: the checkout above is a fixture source, not an oracle
+      # binary, and the copy step is what makes it reachable. Nothing under
+      # test/meth/ has read that variable since Layers 2-3 were retired.
+      #
+      # "Layer 1", not "Layers 1-3", for the same reason: the harness retired
+      # Layers 2-3 in D3, so a step named for them would advertise coverage no
+      # longer being run. Renamed alongside the row in test/regression/README.md
+      # that quotes this step name.
+      - name: Run --meth Layer 1
+        if: matrix.canonical == true
+        run: bash test/regression/meth_oracle.sh
+
+      - name: --meth whole-aligner regressions (D3)
+        if: matrix.canonical == true
+        # Self-contained --meth regressions (each generates its fixtures inline):
+        # dual index + seed->original remap; mixed OT/OB PE per-hypothesis scoring;
+        # OT/OB x strand placement; original-alphabet output integrity (Bismark
+        # four-strand XR/XG); and the reverse-strand-conversion matrix flip
+        # (meth_strand_hyp) — a reverse read that is unmapped under the unflipped
+        # matrix and full-length under the fix; the batched OT/OB-partition mate
+        # rescue being byte-identical to the scalar rescue; a mate rescued off a
+        # reverse-strand anchor, or at a contig end where the rescue window is
+        # clamped onto the other strand half, keeping its own XG/XM and an NM
+        # that counts no conversion (collapsed, genomic and TAPS); the `collapsed`
+        # --meth-scoring model; --meth-tags spec resolution (all|none|list|
+        # ^exclusion) plus its guarantee that tag selection leaves the alignment
+        # untouched; the --meth-family flag footguns (a value orphaned by
+        # `--meth taps` / `--meth-tags XR XG` / `--meth-seed-prune baseline` is
+        # diagnosed by name instead of being aligned to as the reference, a
+        # reference genuinely named after one of those values still works, and
+        # `-XM` == `^XM`); and the --meth-seed-prune seed prune (the num_smem==1
+        # must-fix maps; default==spec30; off/spec30 placement-invariant;
+        # -t1==-t4 determinism; flag/env equivalence; malformed-value handling;
+        # and stats-verified that the prune removes seeds, regime-A keeps all,
+        # and baseline differs from spec30); and a control byte (0, TAB) in a
+        # read's sequence line, which must come out as N in SEQ and in scoring
+        # without truncating the original bases or losing XR:Z and the -C tags.
+        env:
+          BWA_MEM3: ${{ github.workspace }}/bwa-mem3
+        run: |
+          # All but meth_seed_index `exit 0` with "SKIP: samtools not on PATH"
+          # when samtools is missing, so without this assertion a runner that
+          # lost the apt package would turn the whole step into a green no-op.
+          command -v samtools >/dev/null 2>&1 \
+            || { echo "FAIL: samtools not on PATH; the --meth regressions would all SKIP"; exit 1; }
+          for t in meth_seed_index meth_mixed_pe_asym meth_pe_placement \
+                   meth_output_integrity meth_reverse_strand_conversion \
+                   meth_seed_unpacked_ref_not_loaded \
+                   meth_rescue_batched_identical meth_rescue_strand \
+                   meth_collapsed_scoring \
+                   meth_tags meth_flag_footguns meth_seed_prune meth_nul_base; do
+            echo "::group::$t"; bash "test/regression/$t.sh"; echo "::endgroup::"
+          done
+
+  # The canonical row's three alternate-configuration builds, split out so they
+  # run alongside the matrix instead of at the end of its slowest row. Each is a
+  # full rebuild that replaces $GITHUB_WORKSPACE/bwa-mem3, so on the canonical
+  # row they had to run last and in series, adding ~2.5 min to the job that
+  # sets the workflow's wall time. They need nothing the canonical row produces,
+  # only its configuration (Linux x86_64, avx2, clang-19) and the chr22 fixture,
+  # so the arch/compiler/mimalloc values below are that row's, spelled out.
+  rebuild-variants:
+    name: Rebuild variants (debug macros, SIMD floor, ASAN)
+    runs-on: ubuntu-latest
+    # Three builds plus the chr22 fixture and parity, a few minutes normally.
+    # Ceiling catches a hung runner only.
+    timeout-minutes: 30
+    env:
+      CXX: clang++-19
+      CC: clang-19
+    steps:
+      - name: Checkout
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+          submodules: recursive
+
+      - name: Install dependencies (Linux)
+        # The matrix rows' package set (same list and version, so the same apt
+        # cache): bwa for the chr22 parity baseline and samtools for
+        # header_parity.sh, on top of the build dependencies.
+        uses: awalsh128/cache-apt-pkgs-action@acb598e5ddbc6f68a970c5da0688d2f3a9f04d05 # v1.6.0
+        with:
+          packages: zlib1g-dev libdeflate-dev bwa autoconf automake samtools libomp-dev
+          version: 1.1
+
+      - name: Install clang-19 (Linux)
+        uses: ./.github/actions/install-clang-19
+
+      - name: Stage chr22 fixture (reference, bwa index, simulated reads)
+        uses: ./.github/actions/chr22-fixture
+
+      - name: Opt-in debug/instrumentation macro build (chr22 parity)
+        # The expensive debug checks and instrumentation in this tree sit behind
+        # opt-in macros rather than `#ifndef NDEBUG`, because nothing here
+        # defines NDEBUG (see test/regression/ndebug_gate_lint.sh). That is
+        # correct, but it means no CI row compiles them, so they can rot
+        # unnoticed until the dead code is deleted -- or, worse, until someone
+        # enables one to debug a live problem and finds it no longer builds.
+        #
+        # One rebuild with every such macro on at once, then the same chr22
+        # parity check the row already runs against the normal binary. This
+        # asserts two things: the guarded code still compiles, and every check
+        # it enables holds on real data. Each flag is an assertion or
+        # cross-check, scratch poisoning, a buffer shrunk to force a grow path,
+        # or measurement counters that never feed the alignment result, so
+        # output must be unchanged -- a failure here is a genuine invariant
+        # violation, not a debug-build artifact. test/regression/
+        # debug_macro_flag_lint.sh keeps this list and the macros in src/ in step.
+        #
+        # First in this job, so the tree is fresh and needs no `make clean`. The
+        # chr22 bwa-mem3 index is built here with this binary: the debug macros
+        # are aligner-side checks and do not touch the index format, and the
+        # ASAN step below reuses the same index.
+        run: |
+          make -j"$(nproc)" arch=avx2 \
+            CXX=clang++-19 \
+            USE_MIMALLOC=1 \
+            EXTRA_CXXFLAGS="-DBWA_MEM3_DEBUG_CHN_FLT_XCHECK -DBWA_MEM3_DEBUG_RID_CHECK -DBWA_MEM3_DEBUG_UNGAPPED_XCHECK -DBSW8_ASSERT_ENVELOPE -DBWA_MEM3_DEBUG_POISON -DBWAMEM3_UGP_PROFILE=1 -DBWA_MEM3_DEBUG_RESCUE_STATS -DBWA_MEM3_DEBUG_SRTGG_TINY -DBWA_MEM3_DEBUG_P3_XCHECK -DBWA_MEM3_DEBUG_RESCUE_SKIP_XCHECK -DBWA_MEM3_DEBUG_RIGHT_H0_XCHECK"
+          "$GITHUB_WORKSPACE/bwa-mem3" index /tmp/chr22/chr22.fa
+          BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
+          CHR22_FA=/tmp/chr22/chr22.fa \
+          BWA_CHR22_FA=/tmp/chr22/bwa_chr22.fa \
+          CHR22_SIM_DIR=/tmp/chr22-sim \
+          bash test/regression/chr22_parity.sh
+          # The chr22 reads rarely reach the chaining / Pass-3 fast paths'
+          # fallbacks, so run the fixture built to force them (equal-position
+          # chains, over-cap reads, 36 kb reads, --seed-order, --meth) with
+          # BWA_MEM3_DEBUG_P3_XCHECK and _UNGAPPED_XCHECK cross-checking each
+          # fast path against the code it replaces.
+          BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
+          bash test/regression/chain_flat_replay_identity.sh
+
+      - name: SIMD floor enforcement (TESTING_BUILD, injected below-floor tier)
+        # What happens when the binary lands on a host older than the floor it
+        # was built for is a user-facing promise: refuse with exit 2 and a
+        # readable [E::bwamem3] message, not a SIGILL. host_floor_enforce.sh
+        # asserts exactly that, using the BWAMEM3_TESTING_HOST_TIER hook to
+        # inject a below-floor tier, and it had never run in CI -- it hangs off
+        # `test-injection`, a target no workflow invoked.
+        #
+        # Invoked through the target rather than by calling the script, so the
+        # env contract (injected tier, PARITY_FA) lives in one place and the
+        # target itself stays exercised. This job builds avx2, so sse41 is below
+        # floor. The reference is never opened -- the precheck fires first --
+        # so /dev/null is a real fixture here, not a shortcut.
+        #
+        # The `make clean` discards the debug-macro build above. The flags are
+        # repeated on the second `make` so it sees the same configuration and
+        # treats the build as up to date instead of rebuilding.
+        #
+        # The same target also runs stream_output_order.sh, which uses the
+        # BWAMEM3_TESTING_WRITE_DELAY_MS hook to hold every write step back and
+        # checks that output streaming still writes the batches in order.
+        #
+        # USE_MIMALLOC=1 is spelled out rather than left to the Makefile
+        # default: TESTING_BUILD is meant to vary one thing against the canonical
+        # row's configuration (avx2, clang-19, mimalloc), and that default
+        # matching the row today is a coincidence, not a contract.
+        run: |
+          make clean
+          make -j"$(nproc)" arch=avx2 \
+            CXX=clang++-19 \
+            USE_MIMALLOC=1 TESTING_BUILD=1
+          make test-injection arch=avx2 \
+            CXX=clang++-19 \
+            USE_MIMALLOC=1 TESTING_BUILD=1
+
+      - name: Short-read SE smoke (chr22, ASAN, dense+variable-length)
+        # Guards the wsize_mem byte-vs-entry capacity-tracker class of bug
+        # fixed in PR #100. The fixture simulates 25-50 bp variable-length
+        # reads from chr22:14M-20M (pericentromeric, repeat-rich) at 5-10%
+        # error so SMEM density per base exceeds tot_len bytes across
+        # successive batches with mismatched byte totals — exactly the
+        # regime that inverts the `if (tot_len >= wsize_mem)` gate.
+        # Builds with ASAN=1 (forces USE_MIMALLOC=0; mimalloc and asan
+        # can't coexist) so the heap-buffer-overflow in mem_collect_smem
+        # surfaces as a non-zero exit independent of allocator behavior.
+        # Uses the chr22 bwa-mem3 index built by the debug-macro step. Runs once,
+        # on this avx2 build, because PR #100 confirmed the bug is
+        # input-regime-specific, not codegen-/SIMD-specific (reproduces on AVX2,
+        # AVX-512BW, SMEM_LOCKSTEP_N=1).
+        run: |
+          make clean
+          make -j"$(nproc)" arch=avx2 \
+            CXX=clang++-19 ASAN=1
+          BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
+          CHR22_FA=/tmp/chr22/chr22.fa \
+          CHR22_SIM_DIR=/tmp/chr22-sim-dense \
+          PIXI_MANIFEST="$GITHUB_WORKSPACE/test/holodeck/pixi.toml" \
+          bash test/regression/short_read_smoke.sh
+          # Re-run the header regression against the SAME asan binary. The
+          # header writers size buffers from header text, and a one-byte
+          # overrun there changes no output byte, so the non-asan run of this
+          # script on the canonical row cannot see it -- only asan can. Cheap
+          # (it builds its own 3-contig ALT fixture) and it needs the samtools
+          # apt package this job installs for `samtools dict`.
+          BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
+          HEADER_PARITY_WORK_DIR=/tmp/header-parity-asan \
+          bash test/regression/header_parity.sh
+          # The flat chaining index clears the read's chain seed pool when it
+          # hands a read to the kbtree, which then rebuilds the read's chains
+          # in the pool and drains them into the seed window. A stale pool
+          # index or an overrun in that drain may change no output byte, so
+          # asan checks it; the fixture forces that hand-off on hundreds of
+          # reads.
+          BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
+          bash test/regression/chain_flat_replay_identity.sh
+          # Re-run the CLI-input safety test against the SAME asan binary. Its
+          # bwa_escape trailing-backslash cases are a heap over-read inside
+          # libbwa; on the plain (non-asan) build on the canonical row the read
+          # usually lands on allocator padding and the assertions still pass, so
+          # only asan reliably turns the OOB into a failure.
+          make ASAN=1 arch=avx2 \
+            CXX=clang++-19 cli_arg_safety_test
+          ./cli_arg_safety_test
+
+  coverage:
+    name: Coverage (Linux AVX2, gcov → Codecov)
+    runs-on: ubuntu-latest
+    # Build + tests under coverage instrumentation, ~a few minutes normally.
+    timeout-minutes: 30
+    # Coverage uses gcov/gcovr, which are GCC tools, so this lane must build with
+    # g++ — below the compiler floor by necessity, so it opts out.
+    env:
+      # Select the below-floor compiler explicitly at job scope so every direct
+      # and nested `make` uses it, rather than relying on the runner default.
+      CXX: g++
+      CC: gcc
+      ALLOW_UNSUPPORTED_COMPILER: "1"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+          submodules: recursive
+
+      - name: Install dependencies
+        uses: awalsh128/cache-apt-pkgs-action@acb598e5ddbc6f68a970c5da0688d2f3a9f04d05 # v1.6.0
+        with:
+          packages: zlib1g-dev libdeflate-dev autoconf automake gcovr
+          version: 1.0
+
+      - name: Build libbwa.a with coverage
+        run: make -j"$(nproc)" arch=avx2 CXX=g++ USE_MIMALLOC=0 COVERAGE=1
+
+      - name: Build test binaries with coverage
+        # Go through the parent test-binaries target so ARCH_FLAGS_FROM_PARENT
+        # propagates and the test TU sees the same __AVX2__ / __AVX512BW__
+        # surface libbwa.a was compiled with. COVERAGE=1 still flows in via
+        # MAKEFLAGS.
+        run: make test-binaries arch=avx2 CXX=g++ COVERAGE=1
+
+      - name: Run unit tests
+        run: ./test/bwa_mem3_tests_unit
+
+      - name: Run integration tests
+        run: ./test/bwa_mem3_tests_integration
+
+      - name: Collect coverage into Cobertura XML
+        # gcovr walks the tree, runs gcov on each .gcda, and emits a
+        # single Cobertura XML that Codecov can consume directly. Limit
+        # to src/ and test/ (skip vendored htslib / mimalloc / etc.).
+        # `--filter` patterns are regular expressions matched against
+        # paths relative to `--root` and are NOT implicitly anchored, so
+        # prefix each with `^` to scope them to the project root and
+        # cleanly exclude anything under ext/ that happens to share a
+        # subpath (e.g. ext/htslib/test/).
+        run: |
+          gcovr --root . \
+                --filter '^src/' --filter '^test/framework/' \
+                --filter '^test/unit/' --filter '^test/integration/' \
+                --print-summary \
+                --xml coverage.xml
+
+      - name: Upload coverage to Codecov
+        uses: codecov/codecov-action@57e3a136b779b570ffcdbf80b3bdc90e7fab3de2 # v6.0.0
+        with:
+          files: coverage.xml
+          fail_ci_if_error: false
+          verbose: true
+
+  # MemorySanitizer gate for the batched banded-SW kernels' padded-lane
+  # initialization. The kernels round each batch up to a whole SIMD width and
+  # process the trailing padding lanes, reading their input fields back
+  # (idr/idq -> seq pointers; h0 -> the banded DP seed and the cross-lane
+  # all-lanes-done reduction). A tier that leaves one of those fields
+  # uninitialized reads indeterminate memory -- benign in output (proven
+  # byte-identical) but real UB. The in-tree tests build the batch with a
+  # std::vector, which value-initializes the padding to 0, so they cannot see
+  # it; this gate hands the kernels a raw-malloc'd (genuinely uninitialized)
+  # pair array and runs under MSan, which reports any padded-lane read the
+  # kernel did not first write. It is the automated form of the manual review
+  # that caught this class -- see test/kernel_padded_lane_uninit_test.cpp.
+  #
+  # continue-on-error until the padded-lane fixes land: on a tree that still
+  # has an uninitialized padded field this gate FAILS (exit 77) -- that is the
+  # gate working, not a flake. This lane is added alongside the fixes, so on the
+  # current base it is expected red; the soft-fail keeps it from blocking while
+  # it and the fixes merge, then it flips to a hard gate. FLIP TO A HARD GATE
+  # (delete `continue-on-error`) ONCE THE PADDED-LANE INITIALIZATION FIXES ARE
+  # IN main.
+  msan-padded-lane-gate:
+    name: MSan padded-lane gate (banded-SW)
+    runs-on: ubuntu-latest
+    # One instrumented build of the kernel + a single fast run. Ceiling catches
+    # a hung runner only.
+    timeout-minutes: 20
+    continue-on-error: true
+    # MSan is a clang-only instrumentation; clang-19 is the shipping/floor
+    # compiler, installed from apt.llvm.org below (same as the matrix), so no
+    # ALLOW_UNSUPPORTED_COMPILER opt-out is needed here.
+    env:
+      CXX: clang++-19
+      CC: clang-19
+    steps:
+      - name: Checkout
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+          submodules: recursive
+
+      - name: Install dependencies (Linux)
+        # Same set the matrix rows install: zlib/libdeflate for htslib's static
+        # link path, autoconf/automake for its configure, libomp for the
+        # libsais -fopenmp compile pulled in when building libbwa.a. libomp-19-dev
+        # (matching clang-19) is added by the clang-19 install step below.
+        uses: awalsh128/cache-apt-pkgs-action@acb598e5ddbc6f68a970c5da0688d2f3a9f04d05 # v1.6.0
+        with:
+          packages: zlib1g-dev libdeflate-dev autoconf automake libomp-dev
+          version: 1.1
+
+      - name: Install clang-19 (Linux)
+        # Same verified-key install as the build-and-test matrix.
+        uses: ./.github/actions/install-clang-19
+
+      - name: Build the padded-lane gate under MemorySanitizer
+        # MSAN=1 forces USE_MIMALLOC off (mimalloc's malloc override interposes
+        # ahead of the sanitizer runtime) and compiles with -fsanitize=memory
+        # -fsanitize-memory-track-origins=2. Built at -march=native against the
+        # native-tier kernel object, so this runner's widest getScores8/16
+        # wrappers are the ones exercised (avx2/avx512bw on this x86 lane).
+        run: |
+          make -j"$(nproc)" MSAN=1 CXX=clang++-19 CC=clang-19 \
+            kernel_padded_lane_uninit_test
+
+      - name: Run the padded-lane gate
+        # exitcode=77 so an uninitialized padded-lane read is a distinct,
+        # unmistakable failure code (not the 1 a build/link error would give);
+        # halt_on_error=1 stops at the first report. Exit 0 == every padded-lane
+        # field the kernel reads was written first.
+        run: |
+          MSAN_OPTIONS=exitcode=77:halt_on_error=1 \
+            ./kernel_padded_lane_uninit_test
+
+  # Profiling (--profile) is compiled out of the default build, so the matrix
+  # rows above never exercise the STAGE_PROF=1 code path. Build it here (and run
+  # the stage_prof unit test) so the opt-in path cannot silently bit-rot.
+  profiling-build:
+    name: Profiling build (STAGE_PROF=1)
+    runs-on: ubuntu-latest
+    # Single instrumented build plus a small unit test and one regression.
+    timeout-minutes: 20
+    # A specialized instrumentation lane exercising the STAGE_PROF=1 code path;
+    # builds with the runner's g++ (below the floor) and opts out. Migrating it
+    # to clang-19 is a possible follow-up.
+    env:
+      # Select the below-floor compiler explicitly at job scope so every direct
+      # and nested `make` uses it, rather than relying on the runner default.
+      CXX: g++
+      CC: gcc
+      ALLOW_UNSUPPORTED_COMPILER: "1"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+          submodules: recursive
+
+      - name: Install dependencies (Linux)
+        uses: awalsh128/cache-apt-pkgs-action@acb598e5ddbc6f68a970c5da0688d2f3a9f04d05 # v1.6.0
+        with:
+          packages: zlib1g-dev libdeflate-dev autoconf automake libomp-dev
+          version: 1.1
+
+      - name: Build with profiling compiled in
+        run: make -j"$(nproc)" STAGE_PROF=1 BASELINE_ARCH=avx2 CXX=g++ USE_MIMALLOC=1
+
+      - name: --profile is exposed in this build
+        run: |
+          ./bwa-mem3 mem 2>&1 | grep -q -- '--profile' \
+            || { echo "::error::--profile missing from a STAGE_PROF=1 build"; exit 1; }
+
+      - name: stage_prof unit test
+        run: make stage_prof_test && ./stage_prof_test
+
+      - name: Partial cohort slices report their compute CPU
+        # Only a STAGE_PROF build can run this, which is why it lives here and
+        # not in the matrix rows above. Cohort slicing gives step 1 an early
+        # exit; if that exit forgets to harvest g_ktfor, the slice's compute CPU
+        # is destroyed rather than merely unreported, and --profile under-counts
+        # in proportion to how much slicing is happening.
+        run: |
+          BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" \
+          FIXTURES="$GITHUB_WORKSPACE/test/fixtures" \
+          bash test/regression/profile_slice_cpu.sh
