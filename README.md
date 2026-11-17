@@ -137,7 +137,7 @@ For the human genome (T2T-CHM13v2.0, 3.1 Gbp), approximately:
 |---|---|---|
 | RosaSeed 2-step index (`-j 14`) | about 53 GiB | about 121 GiB while building, about 103 GiB afterwards |
 | BWA-MEM3 index | about 70 GiB | about 10 GiB |
-| aligning with RosaSeed (BWA-MEM3) | 44 GiB with 1 thread, 49 GiB with 24, 54 GiB with 48 | the output SAM, about 1.3 GB per million read pairs of 250 bp |
+| aligning with RosaSeed (using the downstream stages of BWA-MEM3) | 44 GiB with 1 thread, 49 GiB with 24, 54 GiB with 48 | the output SAM, about 1.3 GB per million read pairs of 250 bp |
 
 The memory of each variant is in the table above. For the other indexes, see
 [index-builder/README.md](index-builder/README.md).
