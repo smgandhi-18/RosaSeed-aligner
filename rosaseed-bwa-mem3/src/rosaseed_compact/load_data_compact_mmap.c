@@ -392,7 +392,7 @@ void load_bwt_data_structures(void)
 
     for (size_t v = 0; v < sa_n; ++v) {
         if (sa_ls_word[v] == 0 && sa_ms_byte[v] == 0) {
-            int64_t sentinel_from_sa = (int)((uint64_t)v << SA_COMPRESSION_FACTOR_POWER);
+            int64_t sentinel_from_sa = (int64_t)((uint64_t)v << SA_COMPRESSION_FACTOR_POWER);
             if (sentinel_from_sa != sentinel_index) {
                 fprintf(stderr,
                     "NOTE: sentinel from SA scan (%ld) differs from "

@@ -179,7 +179,6 @@ static void rosaseed_core_ensure_thread_buffers(int64_t max_hits_for_call,
     }
 
     int64_t needed = (int64_t)MATCH_ARRAY_CAPACITY * g_sa_max_occ;
-    if (needed > max_hits_for_call) needed = max_hits_for_call;
 
     if (tl_rbeg_capacity < needed) {
         int64_t *newbuf =

@@ -313,7 +313,7 @@ void phaseI_routine(
             continue;
         }
 
-        uint64_t unique_raw_start = 0;
+        uint64_t unique_raw_start = RS_POS_UNSET;
 
         while (read_idx_base >= 0) {
             uint64_t L_before = l, H_before = h;
@@ -355,7 +355,7 @@ void phaseI_routine(
         }
 
         diff = h - l;
-        if (diff == 1 && unique_raw_start == 0)
+        if (diff == 1 && unique_raw_start == RS_POS_UNSET)
             unique_raw_start = reconstruct_ref_base_index(l);
 
         int interval = (int)diff;
@@ -426,7 +426,7 @@ static void phaseI1_slot_init(
     st->first_iter     = 1;
     st->phase          = 0;
     st->fm_loop_done   = 0;
-    st->unique_raw_start = 0;
+    st->unique_raw_start = RS_POS_UNSET;
     memset(st->rep_cov, 0, sizeof st->rep_cov);
 
     const int E0_base = read_len - 1;
@@ -515,7 +515,7 @@ static int phaseI1_slot_step(PhaseI1_PivotState *st)
         st->seed_end_base   = pivot_base;
         st->seed_len_bases  = JT_LEN_NT;
         st->read_idx_base   = pivot_base - JT_LEN_NT;
-        st->unique_raw_start = 0;
+        st->unique_raw_start = RS_POS_UNSET;
         st->fm_loop_done    = 0;
 
         if (st->diff == 0 || st->l >= st->h) {
@@ -648,7 +648,7 @@ static int phaseI1_slot_step(PhaseI1_PivotState *st)
 
         st->diff = st->h - st->l;
 
-        if (st->diff == 1 && st->unique_raw_start == 0)
+        if (st->diff == 1 && st->unique_raw_start == RS_POS_UNSET)
             st->unique_raw_start = reconstruct_ref_base_index(st->l);
 
         int interval = (int)st->diff;
@@ -687,7 +687,7 @@ static int phaseI1_slot_step(PhaseI1_PivotState *st)
 
         st->phase        = 0;
         st->fm_loop_done = 0;
-        st->unique_raw_start = 0;
+        st->unique_raw_start = RS_POS_UNSET;
         return 1;
     }
 

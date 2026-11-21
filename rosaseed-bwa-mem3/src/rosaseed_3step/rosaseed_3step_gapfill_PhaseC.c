@@ -199,6 +199,15 @@ int ref_walk_pairwise_back_b4_3step_gapfill(
             return matched;
         }
 
+        /* text position 0: nothing further to the left */
+        if (r == 0) {
+            *ref_after = UINT64_MAX;
+            *new_read_idx_base = i - 3;
+            *leftmost_sym = best_sym;
+            *leftmost_off = best_off;
+            return matched;
+        }
+
         --r;
     }
 
@@ -330,7 +339,7 @@ int run_single_pivot_3step_gapfill(
     int seed_len_bases = JT_LEN_NT_3STEP;
     int read_idx_base  = pivot_base - JT_LEN_NT_3STEP;
 
-    uint64_t ref_after = 0;
+    uint64_t ref_after = RS_POS_UNSET;
     uint64_t leftmost_sym_tmp = 0;
     uint8_t  leftmost_off_tmp = 0;
 
@@ -395,7 +404,7 @@ int run_single_pivot_3step_gapfill(
 
             if (diff < (uint64_t)min_intv &&
                 seed_len_bases >= min_seed_len) {
-                if (diff == 1 && ref_after == 0) {
+                if (diff == 1 && ref_after == RS_POS_UNSET) {
                     uint64_t ref_pos = reconstruct_ref_base_index(l);
                     ref_after = ref_pos;
                     leftmost_sym_tmp = ref_pos + 1;
@@ -447,7 +456,7 @@ int run_single_pivot_3step_gapfill(
     if (l >= h) return 0;
     if ((h - l) >= (uint64_t)min_intv) return 0;
 
-    if (diff == 1 && ref_after == 0) {
+    if (diff == 1 && ref_after == RS_POS_UNSET) {
         uint64_t ref_pos = reconstruct_ref_base_index(l);
         ref_after = ref_pos;
         leftmost_sym_tmp = ref_pos + 1;
@@ -579,7 +588,7 @@ static inline int gf3_pivot_step(
         sl->diff = sl->h - sl->l;
 
         if (sl->diff < (uint64_t)min_intv && sl->seed_len_bases >= min_seed_len) {
-            if (sl->diff == 1 && sl->ref_after == 0) {
+            if (sl->diff == 1 && sl->ref_after == RS_POS_UNSET) {
                 uint64_t ref_pos = reconstruct_ref_base_index(sl->l);
                 sl->ref_after = ref_pos;
                 sl->leftmost_sym_tmp = ref_pos + 1;
@@ -672,7 +681,7 @@ static int run_gap_pivots_3step(
         slots[i].diff            = 0;
         slots[i].seed_len_bases  = 0;
         slots[i].read_idx_base   = 0;
-        slots[i].ref_after       = 0;
+        slots[i].ref_after       = RS_POS_UNSET;
         slots[i].leftmost_sym_tmp = 0;
         slots[i].leftmost_off_tmp = 0;
         slots[i].phase           = 0;
@@ -717,7 +726,7 @@ static int run_gap_pivots_3step(
         slots[i].seed_end_base   = strand_pivot;
         slots[i].seed_len_bases  = JT_LEN_NT_3STEP;
         slots[i].read_idx_base   = strand_pivot - JT_LEN_NT_3STEP;
-        slots[i].ref_after       = 0;
+        slots[i].ref_after       = RS_POS_UNSET;
         slots[i].leftmost_sym_tmp = 0;
         slots[i].leftmost_off_tmp = 0;
         slots[i].phase           = 0;
@@ -786,7 +795,7 @@ static int run_gap_pivots_3step(
         if (sl->l >= sl->h)                   continue;
         if ((sl->h - sl->l) >= (uint64_t)min_intv) continue;
 
-        if (sl->diff == 1 && sl->ref_after == 0) {
+        if (sl->diff == 1 && sl->ref_after == RS_POS_UNSET) {
             uint64_t ref_pos = reconstruct_ref_base_index(sl->l);
             sl->ref_after = ref_pos;
             sl->leftmost_sym_tmp = ref_pos + 1;

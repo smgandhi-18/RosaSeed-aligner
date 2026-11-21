@@ -277,7 +277,7 @@ void phaseII_routine(
         p1slots[i].jp               = 0;
         p1slots[i].seed_len_bases   = 0;
         p1slots[i].read_idx_base    = 0;
-        p1slots[i].unique_raw_start = 0;
+        p1slots[i].unique_raw_start = RS_POS_UNSET;
         p1slots[i].phase            = 0;
         p1slots[i].unique_at_jump   = 0;
     }
@@ -304,7 +304,7 @@ void phaseII_routine(
         p1slots[i].seed_end_base    = pivot_base;
         p1slots[i].seed_len_bases   = JT_LEN_NT;
         p1slots[i].read_idx_base    = pivot_base - JT_LEN_NT;
-        p1slots[i].unique_raw_start = 0;
+        p1slots[i].unique_raw_start = RS_POS_UNSET;
         p1slots[i].phase            = 0;
         p1slots[i].unique_at_jump   = 0;
 
@@ -462,7 +462,7 @@ void phaseII_routine(
             }
         } else {
             uint64_t diff = h - l;
-            if (diff == 1 && unique_raw_start == 0)
+            if (diff == 1 && unique_raw_start == RS_POS_UNSET)
                 unique_raw_start = reconstruct_ref_base_index(l);
         }
 

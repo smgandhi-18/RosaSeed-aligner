@@ -207,6 +207,15 @@ static inline __attribute__((always_inline)) int ref_walk_pairwise_back_b4(
         best_sym = r;
         best_off = 0;
 
+        /* text position 0: nothing further to the left */
+        if (r == 0) {
+            *ref_after = UINT64_MAX;
+            *new_read_idx_base = i - 2;
+            *leftmost_sym = best_sym;
+            *leftmost_off = best_off;
+            return matched;
+        }
+
         --r;
     }
 
@@ -408,7 +417,7 @@ void phaseI_routine(
             counter_readunique_after1stjump++;
 #endif
             uint64_t ref_pos = l - 1;
-            uint64_t ref_after = 0;
+            uint64_t ref_after = RS_POS_UNSET;
             int mismatch_base = -1, new_read_idx = read_idx_base;
             uint64_t ref_after_tmp = ref_pos;
             leftmost_sym_tmp = ref_pos + 1;
@@ -475,7 +484,7 @@ void phaseI_routine(
             continue;
         }
 
-        uint64_t ref_after = 0;
+        uint64_t ref_after = RS_POS_UNSET;
 
         while (1)
         {
@@ -538,7 +547,7 @@ void phaseI_routine(
         }
 
         diff = h - l;
-        if (diff == 1 && ref_after == 0) {
+        if (diff == 1 && ref_after == RS_POS_UNSET) {
             ref_after = reconstruct_ref_base_index(l);
             leftmost_sym_tmp = ref_after + 1;
             leftmost_off_tmp = 0;
@@ -668,7 +677,7 @@ static void phaseI_slot_init(
     st->first_iter     = 1;
     st->phase          = 0;
     st->fm_loop_done   = 0;
-    st->ref_after      = 0;
+    st->ref_after      = RS_POS_UNSET;
     st->leftmost_sym_tmp = 0;
     st->leftmost_off_tmp = 0;
     memset(st->rep_cov, 0, sizeof st->rep_cov);
@@ -817,7 +826,7 @@ static int phaseI_slot_step(PhaseI_PivotState *st)
         st->seed_end_base   = pivot_base;
         st->seed_len_bases  = JT_LEN_NT;
         st->read_idx_base   = pivot_base - JT_LEN_NT;
-        st->ref_after       = 0;
+        st->ref_after       = RS_POS_UNSET;
         st->leftmost_sym_tmp = 0;
         st->leftmost_off_tmp = 0;
         st->fm_loop_done    = 0;
@@ -965,7 +974,7 @@ static int phaseI_slot_step(PhaseI_PivotState *st)
 
         st->diff = st->h - st->l;
 
-        if (st->diff == 1 && st->ref_after == 0) {
+        if (st->diff == 1 && st->ref_after == RS_POS_UNSET) {
             st->ref_after        = reconstruct_ref_base_index(st->l);
             st->leftmost_sym_tmp = st->ref_after + 1;
             st->leftmost_off_tmp = 0;
@@ -1014,7 +1023,7 @@ static int phaseI_slot_step(PhaseI_PivotState *st)
 
         st->phase        = 0;
         st->fm_loop_done = 0;
-        st->ref_after    = 0;
+        st->ref_after    = RS_POS_UNSET;
         return 1;
     }
 

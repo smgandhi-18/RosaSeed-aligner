@@ -34,6 +34,9 @@ Contacts: Shyama Gandhi <smgandhi@ualberta.ca>
 #include <stdint.h>
 #include <stdbool.h>
 
+/* "not computed yet" marker for a reference position; 0 is a valid position */
+#define RS_POS_UNSET (UINT64_MAX - 1)
+
 #define MATCH_ARRAY_CAPACITY  512
 
 #include <stdio.h>

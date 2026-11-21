@@ -99,6 +99,12 @@ int ref_walk_pairwise_back_b4(
             return matched;
         }
         ++matched; best_sym = r; best_off = 0;
+        /* text position 0: nothing further to the left */
+        if (r == 0) {
+            *ref_after = UINT64_MAX; *new_read_idx_base = i - 3;
+            *leftmost_sym = best_sym; *leftmost_off = best_off;
+            return matched;
+        }
         --r;
     }
 
@@ -247,7 +253,7 @@ void phaseA_3step(
         int seed_end_base  = pivot_base;
         int seed_len_bases = JT_LEN_NT_3STEP;
         int read_idx_base  = pivot_base - JT_LEN_NT_3STEP;
-        uint64_t ref_after = 0;
+        uint64_t ref_after = RS_POS_UNSET;
         uint64_t leftmost_sym_tmp = 0;
         uint8_t  leftmost_off_tmp = 0;
 
@@ -360,7 +366,7 @@ void phaseA_3step(
         }
 
         diff = h - l;
-        if (diff == 1 && ref_after == 0) {
+        if (diff == 1 && ref_after == RS_POS_UNSET) {
             uint64_t ref_pos = reconstruct_ref_base_index(l);
             ref_after = ref_pos;
             leftmost_sym_tmp = ref_pos + 1;
@@ -459,7 +465,7 @@ static void phaseA3_slot_init(
     st->first_iter    = 1;
     st->phase         = 0;
     st->fm_loop_done  = 0;
-    st->ref_after     = 0;
+    st->ref_after     = RS_POS_UNSET;
     st->leftmost_sym_tmp = 0;
     st->leftmost_off_tmp = 0;
     memset(st->rep_cov, 0, sizeof st->rep_cov);
@@ -527,7 +533,7 @@ static int phaseA3_slot_step(PhaseA3_PivotState *st)
         st->seed_end_base   = pivot_base;
         st->seed_len_bases  = JT_LEN_NT_3STEP;
         st->read_idx_base   = pivot_base - JT_LEN_NT_3STEP;
-        st->ref_after       = 0;
+        st->ref_after       = RS_POS_UNSET;
         st->leftmost_sym_tmp = 0;
         st->leftmost_off_tmp = 0;
         st->fm_loop_done    = 0;
@@ -670,7 +676,7 @@ static int phaseA3_slot_step(PhaseA3_PivotState *st)
 
     if (st->phase == 2) {
         st->diff = st->h - st->l;
-        if (st->diff == 1 && st->ref_after == 0) {
+        if (st->diff == 1 && st->ref_after == RS_POS_UNSET) {
             uint64_t ref_pos = reconstruct_ref_base_index(st->l);
             st->ref_after = ref_pos;
             st->leftmost_sym_tmp = ref_pos + 1;
@@ -734,7 +740,7 @@ static int phaseA3_slot_step(PhaseA3_PivotState *st)
             if (jump_addr_is_valid(next_addr))
                 __builtin_prefetch(&jump_pointers[next_addr], 0, 1);
         }
-        st->phase = 0; st->fm_loop_done = 0; st->ref_after = 0;
+        st->phase = 0; st->fm_loop_done = 0; st->ref_after = RS_POS_UNSET;
         return 1;
     }
 

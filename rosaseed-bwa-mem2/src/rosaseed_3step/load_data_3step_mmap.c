@@ -352,19 +352,19 @@ void load_bwt_data_structures(void)
         int64_t sentinel_from_sa  = -1;
         for (size_t i = 0; i < sa_n; ++i) {
             if (sa_ls_word[i] == 0 && sa_ms_byte[i] == 0) {
-                sentinel_from_sa = (int)((uint64_t)i << SA_COMPRESSION_FACTOR_POWER);
+                sentinel_from_sa = (int64_t)((uint64_t)i << SA_COMPRESSION_FACTOR_POWER);
                 break;
             }
         }
         if (sentinel_from_sa >= 0 && sentinel_from_sa != sentinel_from_occ) {
-            fprintf(stderr, "ERROR: sentinel mismatch OCC=%d SA=%d\n",
-                    sentinel_from_occ, sentinel_from_sa);
+            fprintf(stderr, "ERROR: sentinel mismatch OCC=%lld SA=%lld\n",
+                    (long long)sentinel_from_occ, (long long)sentinel_from_sa);
             exit(EXIT_FAILURE);
         }
         sentinel_index = sentinel_from_occ;
         fprintf(stderr,
-            "3-step SA loaded: %zu sampled entries CF=%d sentinel=%d\n",
-            sa_n, 1 << SA_COMPRESSION_FACTOR_POWER, sentinel_index);
+            "3-step SA loaded: %zu sampled entries CF=%d sentinel=%lld\n",
+            sa_n, 1 << SA_COMPRESSION_FACTOR_POWER, (long long)sentinel_index);
     }
 
     if (sentinel_index < 0) {

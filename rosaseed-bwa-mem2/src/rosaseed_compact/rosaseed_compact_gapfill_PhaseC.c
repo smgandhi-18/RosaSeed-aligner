@@ -181,7 +181,7 @@ int run_single_pivot(
     int seed_len_bases = JT_LEN_NT;
     int read_idx_base  = pivot_base - JT_LEN_NT;
 
-    uint64_t unique_raw_start = 0;
+    uint64_t unique_raw_start = RS_POS_UNSET;
 
     GF_PRINT("          jt_interval=%-8lu", (unsigned long)diff);
 
@@ -275,7 +275,7 @@ int run_single_pivot(
 
         diff = h - l;
 
-        if (diff == 1 && unique_raw_start == 0)
+        if (diff == 1 && unique_raw_start == RS_POS_UNSET)
             unique_raw_start = reconstruct_ref_base_index(l);
     }
 
@@ -508,7 +508,7 @@ static int run_gap_pivots(
         slots[i].jp               = 0;
         slots[i].seed_len_bases   = 0;
         slots[i].read_idx_base    = 0;
-        slots[i].unique_raw_start = 0;
+        slots[i].unique_raw_start = RS_POS_UNSET;
         slots[i].phase            = 0;
         slots[i].unique_at_jump   = 0;
     }
@@ -552,7 +552,7 @@ static int run_gap_pivots(
         slots[i].seed_end_base    = strand_pivot;
         slots[i].seed_len_bases   = JT_LEN_NT;
         slots[i].read_idx_base    = strand_pivot - JT_LEN_NT;
-        slots[i].unique_raw_start = 0;
+        slots[i].unique_raw_start = RS_POS_UNSET;
         slots[i].phase            = 0;
         slots[i].unique_at_jump   = 0;
 
@@ -622,7 +622,7 @@ static int run_gap_pivots(
             }
         } else {
             sl->diff = sl->h - sl->l;
-            if (sl->diff == 1 && sl->unique_raw_start == 0)
+            if (sl->diff == 1 && sl->unique_raw_start == RS_POS_UNSET)
                 sl->unique_raw_start = reconstruct_ref_base_index(sl->l);
         }
 

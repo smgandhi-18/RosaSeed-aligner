@@ -168,6 +168,15 @@ int ref_walk_pairwise_back_b4(uint8_t *pat,
             return matched;
         }
 
+        /* text position 0: nothing further to the left */
+        if (r == 0) {
+            *ref_after = UINT64_MAX;
+            *new_read_idx_base = i - 2;
+            *leftmost_sym = best_sym;
+            *leftmost_off = best_off;
+            return matched;
+        }
+
         --r;
     }
 
@@ -235,7 +244,7 @@ int run_single_pivot(
     int      seed_end_base  = pivot_base;
     int      seed_len_bases = JT_LEN_NT;
     int      read_idx_base  = pivot_base - JT_LEN_NT;
-    uint64_t ref_after      = 0;
+    uint64_t ref_after      = RS_POS_UNSET;
     uint64_t leftmost_sym_tmp;
     uint8_t  leftmost_off_tmp;
 
@@ -314,7 +323,7 @@ int run_single_pivot(
     if (l >= h)                                   return 0;
     if ((h - l) >= (uint64_t)min_intv)            return 0;
 
-    if (diff == 1 && ref_after == 0) {
+    if (diff == 1 && ref_after == RS_POS_UNSET) {
         ref_after = reconstruct_ref_base_index(l);
         leftmost_sym_tmp = ref_after + 1;
         leftmost_off_tmp = 0;
@@ -518,7 +527,7 @@ static int run_gap_pivots(
         slots[i].diff            = 0;
         slots[i].seed_len_bases  = 0;
         slots[i].read_idx_base   = 0;
-        slots[i].ref_after       = 0;
+        slots[i].ref_after       = RS_POS_UNSET;
         slots[i].leftmost_sym_tmp = 0;
         slots[i].leftmost_off_tmp = 0;
         slots[i].phase           = 0;
@@ -559,7 +568,7 @@ static int run_gap_pivots(
         slots[i].seed_end_base   = strand_pivot;
         slots[i].seed_len_bases  = JT_LEN_NT;
         slots[i].read_idx_base   = strand_pivot - JT_LEN_NT;
-        slots[i].ref_after       = 0;
+        slots[i].ref_after       = RS_POS_UNSET;
         slots[i].leftmost_sym_tmp = 0;
         slots[i].leftmost_off_tmp = 0;
         slots[i].phase           = 0;
@@ -632,7 +641,7 @@ static int run_gap_pivots(
         if (sl->l >= sl->h)                   continue;
         if ((sl->h - sl->l) >= (uint64_t)min_intv) continue;
 
-        if (sl->diff == 1 && sl->ref_after == 0) {
+        if (sl->diff == 1 && sl->ref_after == RS_POS_UNSET) {
             sl->ref_after = reconstruct_ref_base_index(sl->l);
             sl->leftmost_sym_tmp = sl->ref_after + 1;
             sl->leftmost_off_tmp = 0;

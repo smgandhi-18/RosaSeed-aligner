@@ -228,6 +228,15 @@ static inline __attribute__((always_inline)) int ref_walk_pairwise_back_b4(
             return matched;
         }
 
+        /* text position 0: nothing further to the left */
+        if (r == 0) {
+            *ref_after = UINT64_MAX;
+            *new_read_idx_base = i - 2;
+            *leftmost_sym = best_sym;
+            *leftmost_off = best_off;
+            return matched;
+        }
+
         --r;
     }
 
@@ -391,7 +400,7 @@ static inline __attribute__((always_inline)) int ref_walk_pairwise_back_b4(
         p2slots[i].diff            = 0;
         p2slots[i].seed_len_bases  = 0;
         p2slots[i].read_idx_base   = 0;
-        p2slots[i].ref_after       = 0;
+        p2slots[i].ref_after       = RS_POS_UNSET;
         p2slots[i].leftmost_sym_tmp = 0;
         p2slots[i].leftmost_off_tmp = 0;
         p2slots[i].phase           = 0;
@@ -418,7 +427,7 @@ static inline __attribute__((always_inline)) int ref_walk_pairwise_back_b4(
         p2slots[i].seed_end_base   = pivot_base;
         p2slots[i].seed_len_bases  = JT_LEN_NT;
         p2slots[i].read_idx_base   = pivot_base - JT_LEN_NT;
-        p2slots[i].ref_after       = 0;
+        p2slots[i].ref_after       = RS_POS_UNSET;
         p2slots[i].leftmost_sym_tmp = 0;
         p2slots[i].leftmost_off_tmp = 0;
         p2slots[i].phase           = 0;
@@ -486,7 +495,7 @@ static inline __attribute__((always_inline)) int ref_walk_pairwise_back_b4(
                 sl->diff = sl->h - sl->l;
 
                 if (sl->diff < (uint64_t)min_intv && sl->seed_len_bases >= min_seed_bc) {
-                    if (sl->diff == 1 && sl->ref_after == 0) {
+                    if (sl->diff == 1 && sl->ref_after == RS_POS_UNSET) {
                         sl->ref_after = reconstruct_ref_base_index(sl->l);
                         sl->leftmost_sym_tmp = sl->ref_after + 1;
                         sl->leftmost_off_tmp = 0;
