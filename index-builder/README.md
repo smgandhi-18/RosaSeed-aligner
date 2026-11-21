@@ -74,8 +74,7 @@ Non-ACGT characters in the FASTA are replaced with `A`, so coordinates are uncha
 suffix-array sampling rates are written; the aligner's `-DSA_COMPRESSION_FACTOR_POWER` selects
 which pair it loads, and its `-DLOAD_JTABLE_*` flag must name a table that was built.
 
-The genome must be shorter than 2^32 bp and no k-mer may occur more than 536,870,911 times; the
-builders check both and stop with an error.
+The genome must be shorter than 2^32 bp; the builders check this and stop with an error.
 
 ## Resources (T2T-CHM13v2.0, 3.1 Gbp)
 
@@ -83,10 +82,10 @@ builders check both and stop with an error.
 |---|---|---|---|---|
 | 2-step, `-j 14,15` | 52.3 GiB | 120.8 GiB | 111.0 GiB | 45 min |
 | 1-step, `-j 14,15` | 52.3 GiB | 114.8 GiB | 86.2 GiB | 43 min |
-| 3-step, `-j 15` | 52.3 GiB; 110.1 GiB counting the files the jump-table stage memory-maps | 181.5 GiB | 181.5 GiB | 44 min |
+| 3-step, `-j 15` | 110.1 GiB | 181.5 GiB | 181.5 GiB | 44 min |
 
 Measured on an AMD Ryzen Threadripper PRO 5965WX. The suffix array and BWT are built by gsufsort
-in one thread; it is the longest (21 to 27 minutes) and most memory-hungry stage. Leaving out a
+in one thread; it is the longest stage (21 to 27 minutes). Leaving out a
 jump table saves its size on disk (2 GiB for 14 nt, 8 GiB for 15 nt) and 2 to 11 minutes; a 16 nt
 table adds 32 GiB.
 

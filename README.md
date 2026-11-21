@@ -477,9 +477,8 @@ All other options are those of BWA-MEM3 or BWA-MEM2.
 
 ### Genome size limits
 
-Suffix-array values are stored in 33 bits, so the reference must be shorter than 2^32 bp
-(4.29 Gbp). A k-mer may occur at most 536,870,911 times. The builders and the aligner check these
-limits and stop with an error naming the value.
+The reference must be shorter than 2^32 bp (4.29 Gbp). The index builders check this and stop
+with an error.
 
 ---
 
