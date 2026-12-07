@@ -24,8 +24,8 @@ chaining, Smith-Waterman extension and SAM output.
 These options form a design space. The paper proposes RosaSeed (recommended), RosaSeed-Compact
 (memory-limited systems) and RosaSeed-Rapid (speed), plus RosaSeed-FixedPivots and RosaSeed-3Base,
 which isolate fixed-pivot seeding and 3-base symbols. On the full HG002 paired-end data set with
-one thread, RosaSeed is 3.14× faster in seed processing and 1.89× faster from FASTQ to SAM than
-BWA-MEM3, with variant-calling accuracy equal to or slightly higher than that of BWA-MEM3.
+one thread, RosaSeed is 3.14× faster in seed generation and 1.89× faster from FASTQ to SAM than
+BWA-MEM3, with variant-calling accuracy that matches that of BWA-MEM3.
 
 This repository contains the code used for the paper *RosaSeed: Fast and Accurate Short Read
 Alignment Using a Configurable Seeding Strategy*: RosaSeed integrated with the downstream stages of
