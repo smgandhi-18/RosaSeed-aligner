@@ -401,7 +401,7 @@ Unsampled rows are reached by LF steps.
 | `-DENABLE_F_RC_CHOICE` | At the first pivot of a read, look up both the read and its reverse complement and seed the strand with the narrower interval. Without it, the forward strand is used. |
 | `-DENABLE_PHASE_II` | Supplementary seeding by fixed pivots (Phase B, RosaSeed-FixedPivots) instead of the default gap-directed search (Phase C). |
 | `-DGAPFILL_ALWAYS_RUN_BOTH_STRANDS` | Phase C searches every gap on both strands. |
-| `-DGAPFILL_EARLY_EXIT` | Phase C stops searching a gap once it is covered by a sufficient seed. |
+| `-DGAPFILL_EARLY_EXIT` | Phase C stops emitting seeds for a gap once a single seed covers the whole gap. |
 | `-DTRY_FOUR_CASES_ON_FAIL` | 2-step and 3-step kernels, Phases A and B: when a backward step over a symbol fails, retry with the other left bases, so the seed can still extend by the symbol's right base. |
 | `-DRS_BATCH=N` | Reads seeded together in Phase A (default 32). |
 | `-DRS_BATCH_MAX_READ_LEN=N` | Longest read accepted (default 251). A longer read stops the aligner with an error. |
@@ -454,7 +454,7 @@ accepts them but does not list them.
 | Option | Default | Effect |
 |---|---|---|
 | `--rs-index <dir>` | required | RosaSeed index directory. |
-| `--rs-cap N` | 2000 | Phase A skips a seed whose suffix-array interval is wider than `N`; its bases count as repetitive for MAPQ. |
+| `--rs-cap N` | 2000 | Phase A skips a seed whose suffix-array interval is wider than `N`; if the interval is also wider than 500, its bases count as repetitive for MAPQ. |
 | `--rs-pivots-b N` | 3 | Number of fixed pivots in Phase B (`ENABLE_PHASE_II`). |
 | `--rs-gap N` | 5 | Phase C searches uncovered read regions of at least `N` bases. |
 | `--rs-gap-step N` | 4 | Spacing of Phase C pivots inside a gap (halved in gaps no longer than `k + 1`). |
